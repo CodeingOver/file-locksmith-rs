@@ -1,0 +1,27 @@
+[package]
+name = "locksmith-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Fluent Dark/Light egui GUI for file-locksmith-rs"
+build = "build.rs"
+
+[[bin]]
+name = "file-locksmith"
+path = "src/main.rs"
+
+[dependencies]
+eframe.workspace = true
+egui.workspace = true
+locksmith-core = { path = "../locksmith-core" }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[build-dependencies]
+winresource.workspace = true

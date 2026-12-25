@@ -1,0 +1,178 @@
+//! Process enumeration (`SystemProcessInformation`) and loaded DLL/EXE module scanning
+//! (`EnumProcessModulesEx` with `LIST_MODULES_ALL`) to catch memory-mapped image locks.
+
+use super::ntdll::{
+    OwnedHandle, SYSTEM_PROCESS_INFORMATION_CLASS, SystemProcessInformation,
+    nt_query_system_information_loop, path_to_kernel_name, wide_buf_to_string,
+};
+use crate::Result;
+use crate::matcher::PathMatcher;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use windows_sys::Win32::Foundation::HMODULE;
+use windows_sys::Win32::System::ProcessStatus::{
+    EnumProcessModulesEx, GetModuleFileNameExW, LIST_MODULES_ALL,
+};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcessId, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_INFORMATION,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ, QueryFullProcessImageNameW,
+};
+
+#[derive(Debug, Clone)]
+pub struct RawProcessEntry {
+    pub pid: u32,
+    pub name: String,
+    pub exe_path: Option<String>,
+}
+
+/// Enumerates all running Windows processes using `NtQuerySystemInformation(SystemProcessInformation)`.
+pub fn enumerate_processes() -> Result<Vec<RawProcessEntry>> {
+    let buf = nt_query_system_information_loop(SYSTEM_PROCESS_INFORMATION_CLASS, 512 * 1024)?;
+    let mut result = Vec::new();
+    let mut offset = 0usize;
+
+    while offset + std::mem::size_of::<SystemProcessInformation>() <= buf.len() {
+        let info = unsafe { &*(buf.as_ptr().add(offset).cast::<SystemProcessInformation>()) };
+        let pid = info.unique_process_id as usize as u32;
+        let name = unsafe { info.image_name.to_string_lossy() };
+        let display_name = if name.is_empty() {
+            if pid == 0 {
+                "System Idle Process".to_string()
+            } else if pid == 4 {
+                "System".to_string()
+            } else {
+                format!("PID {pid}")
+            }
+        } else {
+            name
+        };
+
+        let exe_path = query_process_image_path(pid);
+        result.push(RawProcessEntry {
+            pid,
+            name: display_name,
+            exe_path,
+        });
+
+        if info.next_entry_offset == 0 {
+            break;
+        }
+        offset = offset.saturating_add(info.next_entry_offset as usize);
+    }
+
+    Ok(result)
+}
+
+/// Queries the full Win32 executable path for a PID using `PROCESS_QUERY_LIMITED_INFORMATION`.
+pub fn query_process_image_path(pid: u32) -> Option<String> {
+    if pid == 0 || pid == 4 {
+        return None;
+    }
+    let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    let handle = OwnedHandle::from_raw(raw)?;
+
+    let mut buf = vec![0u16; 4096];
+    let mut size = buf.len() as u32;
+    let ok = unsafe {
+        QueryFullProcessImageNameW(
+            handle.raw(),
+            PROCESS_NAME_WIN32,
+            buf.as_mut_ptr(),
+            &mut size,
+        )
+    };
+    if ok == 0 || size == 0 {
+        return None;
+    }
+    Some(String::from_utf16_lossy(&buf[..size as usize]))
+}
+
+/// Scans all loaded modules (EXE/DLLs) across processes and matches them against `matcher`.
+pub fn scan_loaded_modules(
+    processes: &[RawProcessEntry],
+    matcher: &PathMatcher,
+) -> BTreeMap<u32, BTreeSet<String>> {
+    let self_pid = unsafe { GetCurrentProcessId() };
+    let mut pid_files: BTreeMap<u32, BTreeSet<String>> = BTreeMap::new();
+
+    for proc_entry in processes {
+        let pid = proc_entry.pid;
+        if pid == 0 || pid == 4 || pid == self_pid {
+            continue;
+        }
+
+        // First check the process executable path itself (works even when VM_READ is denied).
+        if let Some(exe) = &proc_entry.exe_path
+            && let Some(matched) = match_module_path(matcher, exe)
+        {
+            pid_files.entry(pid).or_default().insert(matched);
+        }
+
+        for mod_path in enumerate_process_modules(pid) {
+            if let Some(matched) = match_module_path(matcher, &mod_path) {
+                pid_files.entry(pid).or_default().insert(matched);
+            }
+        }
+    }
+
+    pid_files
+}
+
+fn match_module_path(matcher: &PathMatcher, module_path: &str) -> Option<String> {
+    if let Some(matched) = matcher.match_dos_path(module_path) {
+        return Some(matched);
+    }
+    // Fallback to NT kernel path resolution to catch subst/symlink/junction aliases.
+    let kernel = path_to_kernel_name(Path::new(module_path))?;
+    matcher.match_kernel_path(&kernel)
+}
+
+fn enumerate_process_modules(pid: u32) -> Vec<String> {
+    let raw = unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, 0, pid) };
+    let Some(handle) = OwnedHandle::from_raw(raw) else {
+        return Vec::new();
+    };
+
+    let mut modules: Vec<HMODULE> = vec![std::ptr::null_mut(); 256];
+    let mut needed: u32 = 0;
+
+    loop {
+        let byte_size = (modules.len() * std::mem::size_of::<HMODULE>()) as u32;
+        let ok = unsafe {
+            EnumProcessModulesEx(
+                handle.raw(),
+                modules.as_mut_ptr(),
+                byte_size,
+                &mut needed,
+                LIST_MODULES_ALL,
+            )
+        };
+        if ok == 0 {
+            return Vec::new();
+        }
+        let count = (needed as usize) / std::mem::size_of::<HMODULE>();
+        if count > modules.len() {
+            modules.resize(count, std::ptr::null_mut());
+            continue;
+        }
+        modules.truncate(count);
+        break;
+    }
+
+    let mut path_buf = vec![0u16; 1024];
+    let mut out = Vec::with_capacity(modules.len());
+    for hmod in modules {
+        let len = unsafe {
+            GetModuleFileNameExW(
+                handle.raw(),
+                hmod,
+                path_buf.as_mut_ptr(),
+                path_buf.len() as u32,
+            )
+        };
+        if len > 0 {
+            out.push(wide_buf_to_string(&path_buf[..len as usize]));
+        }
+    }
+    out
+}
