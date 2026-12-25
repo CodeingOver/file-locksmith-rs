@@ -55,7 +55,9 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Run unit & real Windows kernel lock integration tests
-        run: cargo test --workspace -- --nocapture
+        env:
+          LOCKSMITH_DEBUG: "1"
+        run: cargo test --workspace -- --nocapture --test-threads=1
 
       - name: Build release binaries
         run: cargo build --workspace --release

@@ -267,6 +267,7 @@ pub fn nt_query_system_information_loop(info_class: u32, initial_size: usize) ->
 /// Opens a target file or directory with zero access rights (read-attributes/backup semantics)
 /// and resolves its canonical NT kernel object name (e.g. `\Device\HarddiskVolume3\...`).
 pub fn path_to_kernel_name(path: &Path) -> Option<String> {
+    let debug = std::env::var_os("LOCKSMITH_DEBUG").is_some();
     let wide = to_wide_null(path.as_os_str());
     let raw = unsafe {
         CreateFileW(
@@ -279,15 +280,38 @@ pub fn path_to_kernel_name(path: &Path) -> Option<String> {
             ptr::null_mut(),
         )
     };
-    let handle = OwnedHandle::from_raw(raw)?;
-    file_handle_to_kernel_name_sync(handle.raw())
+    let Some(handle) = OwnedHandle::from_raw(raw) else {
+        if debug {
+            eprintln!(
+                "[locksmith-debug] CreateFileW({}) failed: {}",
+                path.display(),
+                last_os_error_message()
+            );
+        }
+        return None;
+    };
+    let res = file_handle_to_kernel_name_sync(handle.raw());
+    if debug {
+        eprintln!(
+            "[locksmith-debug] path_to_kernel_name({}) -> {:?}",
+            path.display(),
+            res
+        );
+    }
+    res
 }
 
 /// Resolves the NT kernel object name for a known-safe disk handle synchronously.
 pub fn file_handle_to_kernel_name_sync(handle: HANDLE) -> Option<String> {
+    let debug = std::env::var_os("LOCKSMITH_DEBUG").is_some();
     let api = ntdll().ok()?;
     let file_type = unsafe { GetFileType(handle) };
     if file_type != FILE_TYPE_DISK {
+        if debug {
+            eprintln!(
+                "[locksmith-debug] GetFileType returned {file_type} (expected FILE_TYPE_DISK={FILE_TYPE_DISK})"
+            );
+        }
         return None;
     }
 
@@ -303,6 +327,12 @@ pub fn file_handle_to_kernel_name_sync(handle: HANDLE) -> Option<String> {
         )
     };
     if !nt_success(status) {
+        if debug {
+            eprintln!(
+                "[locksmith-debug] NtQueryObject(Name) failed NTSTATUS=0x{:08X} ret_len={return_length}",
+                status as u32
+            );
+        }
         return None;
     }
 
