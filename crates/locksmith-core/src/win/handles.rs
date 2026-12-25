@@ -92,7 +92,7 @@ pub fn scan_open_handles(
     let mut inaccessible_processes = 0usize;
     let mut duplicated_ok = 0usize;
     let mut resolved_names = 0usize;
-    let mut debug_pid: Option<u32> = std::env::var("LOCKSMITH_DEBUG_PID")
+    let debug_pid: Option<u32> = std::env::var("LOCKSMITH_DEBUG_PID")
         .ok()
         .and_then(|s| s.parse().ok());
 
@@ -102,15 +102,21 @@ pub fn scan_open_handles(
             continue;
         }
 
+        let trace_this = debug_pid == Some(pid);
+
         // Skip non-File kernel objects immediately once File ObjectTypeIndex is known.
         if let Some(known_idx) = file_type_index
             && entry.object_type_index != known_idx
         {
+            if trace_this {
+                eprintln!(
+                    "[locksmith-debug] pid={pid} skipped non-file handle=0x{:X} type_idx={} (want {})",
+                    entry.handle_value, entry.object_type_index, known_idx
+                );
+            }
             continue;
         }
 
-        // Skip dangerous access masks known to stall on legacy synchronous pipes when we haven't
-        // filtered yet; still guarded by worker timeout regardless.
         let proc_handle = match proc_handles.entry(pid) {
             std::collections::hash_map::Entry::Occupied(o) => match o.into_mut() {
                 Some(h) => h.raw(),
@@ -125,6 +131,12 @@ pub fn scan_open_handles(
                         raw_h
                     }
                     None => {
+                        if trace_this {
+                            eprintln!(
+                                "[locksmith-debug] pid={pid} OpenProcess(PROCESS_DUP_HANDLE) failed: {}",
+                                super::ntdll::last_os_error_message()
+                            );
+                        }
                         inaccessible_processes += 1;
                         v.insert(None);
                         continue;
@@ -146,6 +158,13 @@ pub fn scan_open_handles(
             )
         };
         if dup_ok == 0 {
+            if trace_this {
+                eprintln!(
+                    "[locksmith-debug] pid={pid} DuplicateHandle(0x{:X}) failed: {}",
+                    entry.handle_value,
+                    super::ntdll::last_os_error_message()
+                );
+            }
             continue;
         }
         let Some(dup_handle) = OwnedHandle::from_raw(dup_raw) else {
@@ -184,15 +203,31 @@ pub fn scan_open_handles(
         match worker.query(dup_handle) {
             QueryOutcome::Resolved(Some(kernel_name)) => {
                 resolved_names += 1;
-                if debug_pid == Some(pid) {
-                    eprintln!("[locksmith-debug] pid={pid} handle_kernel_name={kernel_name}");
+                if trace_this {
+                    eprintln!(
+                        "[locksmith-debug] pid={pid} handle=0x{:X} type_idx={} kernel_name={kernel_name}",
+                        entry.handle_value, entry.object_type_index
+                    );
                 }
                 if let Some(matched_display) = matcher.match_kernel_path(&kernel_name) {
                     pid_files.entry(pid).or_default().insert(matched_display);
                 }
             }
-            QueryOutcome::Resolved(None) => {}
+            QueryOutcome::Resolved(None) => {
+                if trace_this {
+                    eprintln!(
+                        "[locksmith-debug] pid={pid} handle=0x{:X} type_idx={} resolved=None",
+                        entry.handle_value, entry.object_type_index
+                    );
+                }
+            }
             QueryOutcome::Stalled => {
+                if trace_this {
+                    eprintln!(
+                        "[locksmith-debug] pid={pid} handle=0x{:X} type_idx={} STALLED",
+                        entry.handle_value, entry.object_type_index
+                    );
+                }
                 stalled_handles_skipped += 1;
             }
         }
@@ -204,7 +239,6 @@ pub fn scan_open_handles(
             pid_files.len()
         );
     }
-    let _ = &mut debug_pid;
 
     Ok(HandleScanStats {
         pid_files,

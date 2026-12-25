@@ -94,6 +94,8 @@ pub fn scan_loaded_modules(
 ) -> BTreeMap<u32, BTreeSet<String>> {
     let self_pid = unsafe { GetCurrentProcessId() };
     let mut pid_files: BTreeMap<u32, BTreeSet<String>> = BTreeMap::new();
+    let mut path_match_cache: std::collections::HashMap<String, Option<String>> =
+        std::collections::HashMap::new();
 
     for proc_entry in processes {
         let pid = proc_entry.pid;
@@ -103,13 +105,15 @@ pub fn scan_loaded_modules(
 
         // First check the process executable path itself (works even when VM_READ is denied).
         if let Some(exe) = &proc_entry.exe_path
-            && let Some(matched) = match_module_path(matcher, exe)
+            && let Some(matched) = match_module_path_cached(matcher, exe, &mut path_match_cache)
         {
             pid_files.entry(pid).or_default().insert(matched);
         }
 
         for mod_path in enumerate_process_modules(pid) {
-            if let Some(matched) = match_module_path(matcher, &mod_path) {
+            if let Some(matched) =
+                match_module_path_cached(matcher, &mod_path, &mut path_match_cache)
+            {
                 pid_files.entry(pid).or_default().insert(matched);
             }
         }
@@ -118,13 +122,22 @@ pub fn scan_loaded_modules(
     pid_files
 }
 
-fn match_module_path(matcher: &PathMatcher, module_path: &str) -> Option<String> {
-    if let Some(matched) = matcher.match_dos_path(module_path) {
-        return Some(matched);
+fn match_module_path_cached(
+    matcher: &PathMatcher,
+    module_path: &str,
+    cache: &mut std::collections::HashMap<String, Option<String>>,
+) -> Option<String> {
+    let key = module_path.to_ascii_lowercase();
+    if let Some(cached) = cache.get(&key) {
+        return cached.clone();
     }
-    // Fallback to NT kernel path resolution to catch subst/symlink/junction aliases.
-    let kernel = path_to_kernel_name(Path::new(module_path))?;
-    matcher.match_kernel_path(&kernel)
+
+    let matched = matcher.match_dos_path(module_path).or_else(|| {
+        let kernel = path_to_kernel_name(Path::new(module_path))?;
+        matcher.match_kernel_path(&kernel)
+    });
+    cache.insert(key, matched.clone());
+    matched
 }
 
 fn enumerate_process_modules(pid: u32) -> Vec<String> {

@@ -84,6 +84,7 @@ fn detects_open_file_lock_and_releases_after_terminate() {
 
     let mut child = spawn_lock_holder("file", &locked_file, &ready_file);
     let child_pid = child.id();
+    unsafe { std::env::set_var("LOCKSMITH_DEBUG_PID", child_pid.to_string()) };
 
     let report = scan_paths(std::slice::from_ref(&locked_file), &ScanOptions::default())
         .expect("scan_paths should succeed");
@@ -119,6 +120,7 @@ fn detects_nested_file_lock_when_scanning_parent_folder() {
 
     let mut child = spawn_lock_holder("file", &locked_file, &ready_file);
     let child_pid = child.id();
+    unsafe { std::env::set_var("LOCKSMITH_DEBUG_PID", child_pid.to_string()) };
 
     let report = scan_paths(std::slice::from_ref(&dir), &ScanOptions::default())
         .expect("folder scan_paths should succeed");
@@ -151,6 +153,7 @@ fn detects_folder_lock_from_process_working_directory() {
 
     let mut child = spawn_lock_holder("cwd", &target_dir, &ready_file);
     let child_pid = child.id();
+    unsafe { std::env::set_var("LOCKSMITH_DEBUG_PID", child_pid.to_string()) };
 
     let report = scan_paths(std::slice::from_ref(&target_dir), &ScanOptions::default())
         .expect("cwd folder scan should succeed");
