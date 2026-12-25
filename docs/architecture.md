@@ -38,11 +38,11 @@ Trên Windows, chỉ số `ObjectTypeIndex` của đối tượng nhân loại `
 3. Bỏ qua ngay toàn bộ các handle có `object_type_index != file_type_index` trước khi gọi `OpenProcess` hay `DuplicateHandle`, giảm đáng kể thời gian quét. Nếu không tìm thấy handle thăm dò, hệ thống tự động quay về cơ chế kiểm tra `NtQueryObject(ObjectTypeInformation)` và lưu bộ đệm sau lần khớp đầu tiên.
 
 ### Cơ chế chống treo (`FileNameQueryWorker`)
-Cả `GetFileType` lẫn `NtQueryObject(ObjectNameInformation)` đều có thể bị treo vô thời hạn trên một số handle pipe đồng bộ đang có I/O chờ. Thay vì dùng `TerminateThread` (dễ gây hỏng heap hoặc khóa đồng bộ), `worker.rs` sử dụng một luồng phụ tái sử dụng giao tiếp qua Win32 Event và máy trạng thái nguyên tử (`IDLE` → `BUSY` → `DONE` / `ABANDONED`):
+Cả `GetFileType`, `GetFinalPathNameByHandleW` lẫn `NtQueryObject(ObjectNameInformation)` đều có thể bị treo vô thời hạn trên một số handle pipe đồng bộ đang có I/O chờ. Thay vì dùng `TerminateThread` (dễ gây hỏng heap hoặc khóa đồng bộ), `worker.rs` sử dụng một luồng phụ tái sử dụng giao tiếp qua Win32 Event và máy trạng thái nguyên tử (`IDLE` → `BUSY` → `DONE` / `ABANDONED`):
 - Nếu truy vấn vượt quá ngưỡng thời gian (mặc định `75 ms`), luồng gọi chính chuyển trạng thái nguyên tử sang `ABANDONED`, bàn giao quyền sở hữu `HANDLE` cho luồng bị treo để luồng đó tự đóng nếu thoát được sau này, rồi khởi tạo luồng phụ mới cho các handle tiếp theo.
 
-### So khớp đường dẫn theo tên nhân NT
-Thay vì dựa vào ánh xạ ký tự ổ đĩa dễ lỗi với ổ `subst`, symlink, junction hay đường dẫn ngắn 8.3, mọi tệp/thư mục đích đều được chuyển sang tên đối tượng nhân (ví dụ `\Device\HarddiskVolume3\...`) thông qua `CreateFileW(..., FILE_FLAG_BACKUP_SEMANTICS)` và `NtQueryObject(ObjectNameInformation)`. Việc so khớp tiền tố không phân biệt hoa/thường được thực hiện an toàn với Unicode (bao gồm tiếng Việt có dấu) và tái tạo lại đường dẫn DOS thân thiện khi trả kết quả.
+### So khớp đường dẫn theo tên nhân NT chuẩn hóa
+Thay vì dựa vào ánh xạ ký tự ổ đĩa dễ lỗi với ổ `subst`, symlink, junction hay tên ngắn 8.3 (ví dụ `RUNNER~1` khi tiến trình mở tệp qua `%TEMP%`), mọi tệp/thư mục đích và mọi handle đĩa đều được chuẩn hóa qua `GetFinalPathNameByHandleW(..., FILE_NAME_NORMALIZED | VOLUME_NAME_NT)` (kèm fallback `NtQueryObject(ObjectNameInformation)`). Cách này tự động mở rộng toàn bộ tên ngắn 8.3, symlink và junction về cùng một đường dẫn thiết bị nhân (ví dụ `\Device\HarddiskVolume3\...`), so khớp tiền tố không phân biệt hoa/thường an toàn với Unicode (bao gồm tiếng Việt có dấu) và tái tạo lại đường dẫn DOS thân thiện khi trả kết quả.
 
 ## 3. Tích hợp Explorer không chạy nền và gộp đa chọn (IPC)
 

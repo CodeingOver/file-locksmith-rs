@@ -10,8 +10,9 @@ use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, HANDLE, INVALID_HANDLE_VALUE, NTSTATUS,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    FILE_TYPE_DISK, GetFileType, OPEN_EXISTING,
+    CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_NAME_NORMALIZED, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK, GetFileType, GetFinalPathNameByHandleW,
+    OPEN_EXISTING, VOLUME_NAME_NT,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 
@@ -265,9 +266,9 @@ pub fn nt_query_system_information_loop(info_class: u32, initial_size: usize) ->
 }
 
 /// Opens a target file or directory with zero access rights (read-attributes/backup semantics)
-/// and resolves its canonical NT kernel object name (e.g. `\Device\HarddiskVolume3\...`).
+/// and resolves its canonical normalized NT kernel object name (e.g. `\Device\HarddiskVolume3\...`),
+/// automatically expanding 8.3 short paths, symlinks, junctions, and `subst` drives.
 pub fn path_to_kernel_name(path: &Path) -> Option<String> {
-    let debug = std::env::var_os("LOCKSMITH_DEBUG").is_some();
     let wide = to_wide_null(path.as_os_str());
     let raw = unsafe {
         CreateFileW(
@@ -280,41 +281,22 @@ pub fn path_to_kernel_name(path: &Path) -> Option<String> {
             ptr::null_mut(),
         )
     };
-    let Some(handle) = OwnedHandle::from_raw(raw) else {
-        if debug {
-            eprintln!(
-                "[locksmith-debug] CreateFileW({}) failed: {}",
-                path.display(),
-                last_os_error_message()
-            );
-        }
-        return None;
-    };
-    let res = file_handle_to_kernel_name_sync(handle.raw());
-    if debug {
-        eprintln!(
-            "[locksmith-debug] path_to_kernel_name({}) -> {:?}",
-            path.display(),
-            res
-        );
-    }
-    res
+    let handle = OwnedHandle::from_raw(raw)?;
+    file_handle_to_kernel_name_sync(handle.raw())
 }
 
-/// Resolves the NT kernel object name for a known-safe disk handle synchronously.
+/// Resolves the normalized NT kernel object name for a known-safe disk handle synchronously.
 pub fn file_handle_to_kernel_name_sync(handle: HANDLE) -> Option<String> {
-    let debug = std::env::var_os("LOCKSMITH_DEBUG").is_some();
-    let api = ntdll().ok()?;
     let file_type = unsafe { GetFileType(handle) };
     if file_type != FILE_TYPE_DISK {
-        if debug {
-            eprintln!(
-                "[locksmith-debug] GetFileType returned {file_type} (expected FILE_TYPE_DISK={FILE_TYPE_DISK})"
-            );
-        }
         return None;
     }
 
+    if let Some(normalized) = final_nt_path_by_handle(handle) {
+        return Some(normalized);
+    }
+
+    let api = ntdll().ok()?;
     let mut buf = vec![0u8; 64 * 1024];
     let mut return_length: u32 = 0;
     let status = unsafe {
@@ -327,16 +309,36 @@ pub fn file_handle_to_kernel_name_sync(handle: HANDLE) -> Option<String> {
         )
     };
     if !nt_success(status) {
-        if debug {
-            eprintln!(
-                "[locksmith-debug] NtQueryObject(Name) failed NTSTATUS=0x{:08X} ret_len={return_length}",
-                status as u32
-            );
-        }
         return None;
     }
 
     let info = unsafe { &*(buf.as_ptr().cast::<ObjectNameInformation>()) };
     let name = unsafe { info.name.to_string_lossy() };
+    if name.is_empty() { None } else { Some(name) }
+}
+
+/// Calls `GetFinalPathNameByHandleW` with `FILE_NAME_NORMALIZED | VOLUME_NAME_NT` to return a
+/// fully normalized NT device path (expanding 8.3 short names such as `RUNNER~1` and symlinks).
+pub fn final_nt_path_by_handle(handle: HANDLE) -> Option<String> {
+    let mut wide = vec![0u16; 1024];
+    let flags = FILE_NAME_NORMALIZED | VOLUME_NAME_NT;
+
+    let mut len = unsafe {
+        GetFinalPathNameByHandleW(handle, wide.as_mut_ptr(), wide.len() as u32, flags) as usize
+    };
+    if len == 0 {
+        return None;
+    }
+    if len >= wide.len() {
+        wide.resize(len + 1, 0);
+        len = unsafe {
+            GetFinalPathNameByHandleW(handle, wide.as_mut_ptr(), wide.len() as u32, flags) as usize
+        };
+        if len == 0 || len >= wide.len() {
+            return None;
+        }
+    }
+
+    let name = String::from_utf16_lossy(&wide[..len]);
     if name.is_empty() { None } else { Some(name) }
 }

@@ -17,7 +17,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, AtomicPtr, Ordering};
 use std::time::Duration;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
-use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_DISK, GetFileType};
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_NAME_NORMALIZED, FILE_TYPE_DISK, GetFileType, GetFinalPathNameByHandleW, VOLUME_NAME_NT,
+};
 use windows_sys::Win32::System::Threading::{
     CreateEventW, INFINITE, SetEvent, WaitForSingleObject,
 };
@@ -164,7 +166,8 @@ impl Drop for FileNameQueryWorker {
 }
 
 fn worker_loop(block: Arc<NameQueryBlock>) {
-    let mut buf = vec![0u8; QUERY_BUFFER_BYTES];
+    let mut wide_buf = vec![0u16; 1024];
+    let mut nt_buf = vec![0u8; QUERY_BUFFER_BYTES];
 
     loop {
         let wait_res = unsafe { WaitForSingleObject(block.request_event.raw(), INFINITE) };
@@ -178,8 +181,14 @@ fn worker_loop(block: Arc<NameQueryBlock>) {
             break;
         }
 
-        let queried_name =
-            unsafe { query_disk_handle_name(block.nt_query_object, raw_handle, &mut buf) };
+        let queried_name = unsafe {
+            query_disk_handle_name(
+                block.nt_query_object,
+                raw_handle,
+                &mut wide_buf,
+                &mut nt_buf,
+            )
+        };
         unsafe {
             *block.result.get() = queried_name;
         }
@@ -205,20 +214,43 @@ fn worker_loop(block: Arc<NameQueryBlock>) {
 unsafe fn query_disk_handle_name(
     nt_query_object: NtQueryObjectFn,
     handle: HANDLE,
-    buf: &mut [u8],
+    wide_buf: &mut Vec<u16>,
+    nt_buf: &mut [u8],
 ) -> Option<String> {
     let file_type = unsafe { GetFileType(handle) };
     if file_type != FILE_TYPE_DISK {
         return None;
     }
 
+    // Prefer GetFinalPathNameByHandleW(FILE_NAME_NORMALIZED | VOLUME_NAME_NT) because
+    // NtQueryObject(ObjectNameInformation) preserves 8.3 short names (e.g. `RUNNER~1`) as opened.
+    let flags = FILE_NAME_NORMALIZED | VOLUME_NAME_NT;
+    let mut len = unsafe {
+        GetFinalPathNameByHandleW(handle, wide_buf.as_mut_ptr(), wide_buf.len() as u32, flags)
+            as usize
+    };
+    if len >= wide_buf.len() {
+        wide_buf.resize(len + 1, 0);
+        len = unsafe {
+            GetFinalPathNameByHandleW(handle, wide_buf.as_mut_ptr(), wide_buf.len() as u32, flags)
+                as usize
+        };
+    }
+    if len > 0 && len < wide_buf.len() {
+        let name = String::from_utf16_lossy(&wide_buf[..len]);
+        if !name.is_empty() {
+            return Some(name);
+        }
+    }
+
+    // Fallback to NtQueryObject(ObjectNameInformation) if GetFinalPathNameByHandleW fails.
     let mut return_length: u32 = 0;
     let status = unsafe {
         nt_query_object(
             handle,
             OBJECT_NAME_INFORMATION_CLASS,
-            buf.as_mut_ptr().cast(),
-            buf.len() as u32,
+            nt_buf.as_mut_ptr().cast(),
+            nt_buf.len() as u32,
             &mut return_length,
         )
     };
@@ -227,7 +259,7 @@ unsafe fn query_disk_handle_name(
         return None;
     }
 
-    let info = unsafe { &*(buf.as_ptr().cast::<ObjectNameInformation>()) };
+    let info = unsafe { &*(nt_buf.as_ptr().cast::<ObjectNameInformation>()) };
     let name = unsafe { info.name.to_string_lossy() };
     if name.is_empty() { None } else { Some(name) }
 }
