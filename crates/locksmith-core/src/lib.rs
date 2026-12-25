@@ -171,19 +171,54 @@ pub fn extract_process_icon(exe_path: &Path) -> Option<RgbaIcon> {
     platform::extract_process_icon(exe_path)
 }
 
-/// Installs per-user HKCU Windows Explorer context menu entries for Files, Folders, and Folder Background.
+/// How the Windows 11 modern context menu Sparse MSIX package was registered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Win11InstallMethod {
+    /// Registered loose `AppxManifest.xml` using Windows Developer Mode (no Admin / no cert).
+    DeveloperModeManifest,
+    /// Installed signed Sparse MSIX package with trusted certificate (works without Developer Mode).
+    SignedSparseMsix,
+}
+
+/// Installs per-user HKCU Windows Explorer classic context menu entries for Files, Folders, and Folder Background.
 pub fn install_context_menu(gui_exe_path: &Path) -> Result<()> {
     platform::install_context_menu(gui_exe_path)
 }
 
-/// Removes per-user HKCU Windows Explorer context menu entries.
+/// Removes per-user HKCU Windows Explorer classic context menu entries.
 pub fn uninstall_context_menu() -> Result<()> {
     platform::uninstall_context_menu()
 }
 
-/// Returns `true` if the per-user HKCU Windows Explorer context menu is currently installed.
+/// Returns `true` if the per-user HKCU Windows Explorer classic context menu is currently installed.
 pub fn is_context_menu_installed() -> bool {
     platform::is_context_menu_installed()
+}
+
+/// Installs the Windows 11 top-level File Explorer context menu (`IExplorerCommand` + Sparse MSIX).
+pub fn install_win11_context_menu(install_dir: &Path) -> Result<Win11InstallMethod> {
+    platform::install_win11_context_menu(install_dir)
+}
+
+/// Removes the Windows 11 top-level File Explorer Sparse MSIX context menu package.
+pub fn uninstall_win11_context_menu() -> Result<()> {
+    platform::uninstall_win11_context_menu()
+}
+
+/// Returns `true` if the Windows 11 modern context menu Sparse MSIX package is currently installed.
+pub fn is_win11_context_menu_installed() -> bool {
+    platform::is_win11_context_menu_installed()
+}
+
+/// Returns `true` if Windows Developer Mode is enabled.
+pub fn is_developer_mode_enabled() -> bool {
+    platform::is_developer_mode_enabled()
+}
+
+/// Returns `true` when running on Windows 11 (build >= 22000).
+pub fn is_windows_11() -> bool {
+    platform::is_windows_11()
 }
 
 /// Returns `true` if Windows is configured to use Dark Mode for apps (`AppsUseLightTheme == 0`).

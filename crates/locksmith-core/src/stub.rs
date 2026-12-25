@@ -1,6 +1,8 @@
 //! Non-Windows stubs so `cargo test` runs cleanly on Linux/macOS hosts.
 
-use crate::{IpcStartup, LocksmithError, Result, RgbaIcon, ScanOptions, ScanReport};
+use crate::{
+    IpcStartup, LocksmithError, Result, RgbaIcon, ScanOptions, ScanReport, Win11InstallMethod,
+};
 use std::path::{Path, PathBuf};
 
 pub struct IpcServerInner;
@@ -42,6 +44,26 @@ pub fn uninstall_context_menu() -> Result<()> {
 }
 
 pub fn is_context_menu_installed() -> bool {
+    false
+}
+
+pub fn install_win11_context_menu(_install_dir: &Path) -> Result<Win11InstallMethod> {
+    Err(LocksmithError::UnsupportedPlatform)
+}
+
+pub fn uninstall_win11_context_menu() -> Result<()> {
+    Err(LocksmithError::UnsupportedPlatform)
+}
+
+pub fn is_win11_context_menu_installed() -> bool {
+    false
+}
+
+pub fn is_developer_mode_enabled() -> bool {
+    false
+}
+
+pub fn is_windows_11() -> bool {
     false
 }
 

@@ -1,13 +1,26 @@
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use locksmith_core::{
-    LockSource, LockingProcess, ProcessRisk, ScanOptions, install_context_menu,
-    is_context_menu_installed, is_elevated, restart_explorer, risk_warning, scan_paths,
-    terminate_process, uninstall_context_menu,
+    LockSource, LockingProcess, ProcessRisk, ScanOptions, Win11InstallMethod, install_context_menu,
+    install_win11_context_menu, is_context_menu_installed, is_developer_mode_enabled, is_elevated,
+    is_win11_context_menu_installed, is_windows_11, restart_explorer, risk_warning, scan_paths,
+    terminate_process, uninstall_context_menu, uninstall_win11_context_menu,
 };
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum InstallMode {
+    /// Automatically install the Windows 11 modern top-level menu on Windows 11 (falls back to classic on Windows 10)
+    Auto,
+    /// Install the Windows 11 modern top-level File Explorer menu (IExplorerCommand + Sparse MSIX)
+    Win11,
+    /// Install the classic HKCU Registry menu (under "Show more options" on Windows 11)
+    Classic,
+    /// Install both the Windows 11 modern menu and the classic HKCU menu
+    Both,
+}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -67,15 +80,27 @@ enum Commands {
     /// Cleanly restart Windows Explorer (explorer.exe)
     RestartExplorer,
 
-    /// Install "Unlock with File Locksmith" into HKCU Windows Explorer right-click menu
+    /// Install "Unlock with File Locksmith" into the Windows Explorer right-click menu
     Install {
+        /// Menu integration mode: auto (default), win11, classic, or both
+        #[arg(long, value_enum, default_value_t = InstallMode::Auto)]
+        mode: InstallMode,
+
         /// Explicit path to file-locksmith.exe (defaults to sibling of locksmith.exe)
         #[arg(long)]
         gui_path: Option<PathBuf>,
+
+        /// Restart Windows Explorer right after installing so the menu refreshes immediately
+        #[arg(long)]
+        restart_explorer: bool,
     },
 
-    /// Remove "Unlock with File Locksmith" from HKCU Windows Explorer right-click menu
-    Uninstall,
+    /// Remove "Unlock with File Locksmith" from both Windows 11 modern and classic Explorer menus
+    Uninstall {
+        /// Restart Windows Explorer right after uninstalling
+        #[arg(long)]
+        restart_explorer: bool,
+    },
 
     /// Show current privilege level and Explorer context menu registration status
     Status {
@@ -222,8 +247,12 @@ fn run(cli: Cli) -> ExitCode {
             }
         },
 
-        Commands::Install { gui_path } => {
-            let target = match gui_path.or_else(default_gui_exe_path) {
+        Commands::Install {
+            mode,
+            gui_path,
+            restart_explorer: should_restart,
+        } => {
+            let target_gui = match gui_path.or_else(default_gui_exe_path) {
                 Some(p) => p,
                 None => {
                     eprintln!(
@@ -233,48 +262,145 @@ fn run(cli: Cli) -> ExitCode {
                 }
             };
 
-            if !target.exists() {
-                eprintln!(
-                    "Warning: {} does not exist yet, registering path anyway.",
-                    target.display()
+            let install_dir = target_gui
+                .parent()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("."));
+            let has_win11_dll = install_dir.join("locksmith_shell_ext.dll").exists();
+
+            let effective_mode = match mode {
+                InstallMode::Auto => {
+                    if is_windows_11() && has_win11_dll {
+                        InstallMode::Win11
+                    } else {
+                        InstallMode::Classic
+                    }
+                }
+                explicit => explicit,
+            };
+
+            match effective_mode {
+                InstallMode::Win11 => {
+                    match install_win11_context_menu(&install_dir) {
+                        Ok(method) => {
+                            // Remove legacy HKCU classic menu to avoid duplicate entries under Show more options.
+                            let _ = uninstall_context_menu();
+                            let method_desc = match method {
+                                Win11InstallMethod::DeveloperModeManifest => {
+                                    "Developer Mode loose manifest (AppxManifest.xml)"
+                                }
+                                Win11InstallMethod::SignedSparseMsix => {
+                                    "Signed Sparse MSIX package"
+                                }
+                            };
+                            println!(
+                                "Installed Windows 11 top-level menu \"Unlock with File Locksmith\" via {method_desc}."
+                            );
+                        }
+                        Err(e) => {
+                            eprintln!("Error installing Windows 11 modern menu: {e}");
+                            return ExitCode::from(1);
+                        }
+                    }
+                }
+                InstallMode::Classic => {
+                    if !target_gui.exists() {
+                        eprintln!(
+                            "Warning: {} does not exist yet, registering path anyway.",
+                            target_gui.display()
+                        );
+                    }
+                    match install_context_menu(&target_gui) {
+                        Ok(()) => {
+                            println!(
+                                "Installed classic HKCU menu \"Unlock with File Locksmith\" -> {}",
+                                target_gui.display()
+                            );
+                        }
+                        Err(e) => {
+                            eprintln!("Error: {e}");
+                            return ExitCode::from(1);
+                        }
+                    }
+                }
+                InstallMode::Both => {
+                    if let Err(e) = install_win11_context_menu(&install_dir) {
+                        eprintln!("Error installing Windows 11 modern menu: {e}");
+                        return ExitCode::from(1);
+                    }
+                    if let Err(e) = install_context_menu(&target_gui) {
+                        eprintln!("Error installing classic HKCU menu: {e}");
+                        return ExitCode::from(1);
+                    }
+                    println!(
+                        "Installed both Windows 11 modern top-level menu and classic HKCU menu."
+                    );
+                }
+                InstallMode::Auto => unreachable!(),
+            }
+
+            if should_restart {
+                match restart_explorer() {
+                    Ok(()) => println!("Restarted Windows Explorer."),
+                    Err(e) => eprintln!("Warning: Failed to restart Explorer: {e}"),
+                }
+            } else if matches!(effective_mode, InstallMode::Win11 | InstallMode::Both) {
+                println!(
+                    "Tip: If the menu item does not appear immediately, run `locksmith restart-explorer`."
                 );
             }
 
-            match install_context_menu(&target) {
-                Ok(()) => {
-                    println!(
-                        "Installed \"Unlock with File Locksmith\" context menu -> {}",
-                        target.display()
-                    );
-                    ExitCode::SUCCESS
+            ExitCode::SUCCESS
+        }
+
+        Commands::Uninstall {
+            restart_explorer: should_restart,
+        } => {
+            let mut had_error = false;
+            if is_win11_context_menu_installed() {
+                match uninstall_win11_context_menu() {
+                    Ok(()) => println!("Removed Windows 11 modern context menu package."),
+                    Err(e) => {
+                        eprintln!("Warning: Failed to remove Windows 11 menu package: {e}");
+                        had_error = true;
+                    }
                 }
+            }
+            match uninstall_context_menu() {
+                Ok(()) => println!("Removed classic HKCU context menu entries."),
                 Err(e) => {
-                    eprintln!("Error: {e}");
-                    ExitCode::from(1)
+                    eprintln!("Error removing classic HKCU menu: {e}");
+                    had_error = true;
                 }
+            }
+
+            if should_restart {
+                let _ = restart_explorer();
+            }
+
+            if had_error {
+                ExitCode::from(1)
+            } else {
+                ExitCode::SUCCESS
             }
         }
 
-        Commands::Uninstall => match uninstall_context_menu() {
-            Ok(()) => {
-                println!("Removed \"Unlock with File Locksmith\" from Explorer context menu.");
-                ExitCode::SUCCESS
-            }
-            Err(e) => {
-                eprintln!("Error: {e}");
-                ExitCode::from(1)
-            }
-        },
-
         Commands::Status { json } => {
             let elevated = is_elevated();
-            let menu_installed = is_context_menu_installed();
+            let win11 = is_windows_11();
+            let dev_mode = is_developer_mode_enabled();
+            let win11_installed = is_win11_context_menu_installed();
+            let classic_installed = is_context_menu_installed();
+
             if json {
                 println!(
                     "{}",
                     serde_json::json!({
                         "elevated": elevated,
-                        "context_menu_installed": menu_installed,
+                        "windows_11": win11,
+                        "developer_mode": dev_mode,
+                        "win11_context_menu_installed": win11_installed,
+                        "classic_context_menu_installed": classic_installed,
                     })
                 );
             } else {
@@ -283,9 +409,25 @@ fn run(cli: Cli) -> ExitCode {
                     if elevated { "Yes" } else { "No" }
                 );
                 println!(
-                    "Explorer context menu    : {}",
-                    if menu_installed {
-                        "Installed (HKCU)"
+                    "Windows 11 detected      : {}",
+                    if win11 { "Yes" } else { "No" }
+                );
+                println!(
+                    "Developer Mode           : {}",
+                    if dev_mode { "Enabled" } else { "Disabled" }
+                );
+                println!(
+                    "Win11 Modern Menu (MSIX) : {}",
+                    if win11_installed {
+                        "Installed"
+                    } else {
+                        "Not installed"
+                    }
+                );
+                println!(
+                    "Classic Menu (HKCU)      : {}",
+                    if classic_installed {
+                        "Installed"
                     } else {
                         "Not installed"
                     }
@@ -426,11 +568,21 @@ mod tests {
             _ => panic!("expected Kill command"),
         }
 
-        let install_cli =
-            Cli::try_parse_from(["locksmith", "install"]).expect("should parse install args");
+        let install_cli = Cli::try_parse_from([
+            "locksmith",
+            "install",
+            "--mode",
+            "win11",
+            "--restart-explorer",
+        ])
+        .expect("should parse install args");
         assert!(matches!(
             install_cli.command,
-            Commands::Install { gui_path: None }
+            Commands::Install {
+                mode: InstallMode::Win11,
+                gui_path: None,
+                restart_explorer: true,
+            }
         ));
     }
 }

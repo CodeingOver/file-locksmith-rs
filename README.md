@@ -4,9 +4,10 @@ Công cụ tìm và giải phóng tệp tin hoặc thư mục đang bị khóa t
 
 ## Tính năng chính
 
-- **Không chạy tiến trình nền (0 MB RAM nền):** Chỉ khởi chạy khi bạn nhấp chuột phải trong Windows Explorer hoặc gọi từ dòng lệnh, thoát hoàn toàn ngay khi đóng cửa sổ.
+- **Không chạy tiến trình nền (0 MB RAM nền):** Chỉ khởi chạy khi bạn nhấp chuột phải trong Windows Explorer hoặc gọi từ dòng lệnh, thoát hoàn toàn ngay khi đóng cửa sổ. Phần mở rộng menu Windows 11 (`locksmith_shell_ext.dll`) chạy qua `com:SurrogateServer` và tự giải phóng ngay sau khi thực thi.
+- **Hiện thẳng trên menu chuột phải mới của Windows 11:** Tích hợp COM `IExplorerCommand` + Sparse MSIX hiển thị trực tiếp mục **Unlock with File Locksmith** ở cấp đầu tiên của menu Windows 11 cho cả tệp tin (`*`), thư mục (`Directory`) và nền thư mục (`Directory\Background`), đồng thời vẫn hỗ trợ chế độ Classic HKCU cho Windows 10.
 - **Quét đầy đủ tệp và thư mục (tương đương PowerToys):**
-  - Quét bảng handle của nhân Windows (`NtQuerySystemInformation` + `DuplicateHandle` + `NtQueryObject`) kèm tối ưu lọc `ObjectTypeIndex` động cho đối tượng `File` và worker chống treo (anti-deadlock timeout) đối với named pipe đồng bộ.
+  - Quét bảng handle của nhân Windows (`NtQuerySystemInformation` + `DuplicateHandle` + `GetFinalPathNameByHandleW`) kèm tối ưu lọc `ObjectTypeIndex` động cho đối tượng `File`, chuẩn hóa tên ngắn 8.3/symlink và worker chống treo (anti-deadlock timeout) đối với named pipe đồng bộ.
   - Quét thư mục đệ quy, bao gồm cả tệp con bên trong và tiến trình đang đặt thư mục làm việc hiện tại (`CWD`).
   - Quét các mô-đun `.exe` / `.dll` đang nạp trong bộ nhớ (`EnumProcessModulesEx`).
   - Kết hợp thêm **Windows Restart Manager API** cho tệp lẻ để tăng độ phủ khi chạy không có quyền Quản trị.
@@ -14,26 +15,31 @@ Công cụ tìm và giải phóng tệp tin hoặc thư mục đang bị khóa t
 - **Giao diện Fluent Dark/Light (`file-locksmith.exe`):**
   - Tự động đồng bộ chế độ Sáng/Tối theo cài đặt Windows, hiển thị biểu tượng ứng dụng gốc, `PID`, tài khoản sở hữu, danh sách tệp đang bị giữ (mở rộng/thu gọn).
   - Hỗ trợ tìm kiếm/lọc nhanh, mở thư mục chứa tệp `.exe` (`Open file location`), sao chép `PID`/đường dẫn và kéo-thả tệp/thư mục trực tiếp vào cửa sổ.
-  - Tự động gộp nhiều tệp/thư mục chọn cùng lúc trong Explorer vào **một cửa sổ duy nhất** thông qua Named Pipe ngắn hạn.
+  - Gộp nhiều tệp/thư mục chọn cùng lúc vào **một cửa sổ duy nhất**.
 - **An toàn hệ thống:** Cảnh báo xác nhận trước khi tắt tiến trình hệ thống quan trọng (`csrss.exe`, `lsass.exe`, `svchost.exe`, v.v.) và cung cấp nút **Restart Explorer** chuyên biệt khi `explorer.exe` giữ khóa.
-- **Menu chuột phải gọn nhẹ (`HKCU`):** Đăng ký trực tiếp vào `HKCU\Software\Classes` (không cần quyền Admin, không cần MSIX) cho cả tệp tin, thư mục và nền thư mục.
 - **Giao diện dòng lệnh đầy đủ (`locksmith.exe`):** Hỗ trợ tự động hóa script với mã thoát chuẩn và xuất JSON (`--json`).
 
 ## Cài đặt nhanh
 
 1. Tải bản dựng dựng sẵn `file-locksmith-rs-windows-x64.zip` từ mục **Actions** hoặc **Releases** trên GitHub.
-2. Giải nén `file-locksmith.exe` và `locksmith.exe` vào một thư mục cố định (ví dụ: `C:\Tools\FileLocksmith\`).
-3. Đăng ký menu chuột phải Windows Explorer (không cần quyền Administrator):
+2. Giải nén **toàn bộ nội dung** (giữ `file-locksmith.exe`, `locksmith.exe`, `locksmith_shell_ext.dll`, `AppxManifest.xml`, `FileLocksmithContextMenu.msix`, `FileLocksmithContextMenu.cer` và thư mục `Assets\` nằm cùng nhau) vào một thư mục cố định (ví dụ: `C:\Tools\FileLocksmith\`).
+3. Đăng ký menu chuột phải Windows Explorer và làm mới Explorer ngay lập tức:
    ```powershell
-   .\locksmith.exe install
+   .\locksmith.exe install --restart-explorer
    ```
-   *(Hoặc chạy trực tiếp `.\file-locksmith.exe --install`.)*
-4. Khi muốn gỡ bỏ khỏi menu chuột phải:
+   - **Trên Windows 11:** Lệnh tự động cài đặt **menu chuột phải mới (cấp đầu tiên)**:
+     - Nếu máy đang bật **Developer Mode** (*Settings → System → For developers*), chương trình đăng ký trực tiếp `AppxManifest.xml` không cần quyền Quản trị và không cần chứng chỉ.
+     - Nếu máy **không** bật Developer Mode, chương trình tự xin UAC 1 lần để tin cậy chứng chỉ công khai `FileLocksmithContextMenu.cer` rồi cài gói Sparse MSIX đã ký `FileLocksmithContextMenu.msix`.
+   - **Nếu muốn chọn chế độ thủ công:**
+     ```powershell
+     .\locksmith.exe install --mode win11 --restart-explorer   # Chỉ menu mới Windows 11
+     .\locksmith.exe install --mode classic                    # Chỉ menu cổ điển HKCU (Show more options)
+     .\locksmith.exe install --mode both --restart-explorer    # Hiện ở cả hai menu
+     ```
+4. Khi muốn gỡ bỏ hoàn toàn khỏi cả menu mới lẫn menu cũ:
    ```powershell
-   .\locksmith.exe uninstall
+   .\locksmith.exe uninstall --restart-explorer
    ```
-
-> **Lưu ý trên Windows 11:** Mục **Unlock with File Locksmith** nằm trong menu **Show more options** (`Shift + F10`), hoặc hiển thị ngay ở menu chính nếu bạn đang dùng giao diện menu chuột phải cổ điển.
 
 ## Hướng dẫn sử dụng CLI (`locksmith.exe`)
 
@@ -53,7 +59,7 @@ locksmith kill "C:\DuAn\thu_muc_thu_nghiem" --yes --restart-explorer
 # Khởi động lại Windows Explorer thủ công
 locksmith restart-explorer
 
-# Kiểm tra trạng thái quyền Quản trị và menu chuột phải
+# Kiểm tra trạng thái quyền Quản trị, Developer Mode và trạng thái menu Win11/Classic
 locksmith status
 ```
 
@@ -62,20 +68,21 @@ locksmith status
 Yêu cầu cài đặt [Rust toolchain](https://rustup.rs/) (khuyên dùng Rust 1.88+ / edition 2024 trên Windows MSVC):
 
 ```powershell
-# Chạy toàn bộ unit test và integration test khóa tệp thật trên Windows
+# Chạy toàn bộ unit test, test COM IExplorerCommand và integration test khóa tệp thật trên Windows
 cargo test --workspace
 
 # Biên dịch bản release tối ưu kích thước (LTO + strip)
 cargo build --workspace --release
 ```
 
-Hai tệp thực thi đầu ra nằm tại:
+Ba tệp nhị phân đầu ra nằm tại:
 - `target\release\file-locksmith.exe` (Giao diện GUI)
 - `target\release\locksmith.exe` (Giao diện CLI)
+- `target\release\locksmith_shell_ext.dll` (COM Shell Extension cho menu mới Windows 11)
 
 ## Kiến trúc hệ thống
 
-Xem chi tiết kiến trúc các crate, cơ chế quét handle chống deadlock và quy trình IPC gộp đa chọn tại [docs/architecture.md](docs/architecture.md).
+Xem chi tiết kiến trúc các crate, cơ chế quét handle chống deadlock, COM `IExplorerCommand` và Sparse MSIX tại [docs/architecture.md](docs/architecture.md).
 
 ## Giấy phép
 

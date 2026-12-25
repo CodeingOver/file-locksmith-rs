@@ -5,8 +5,9 @@ mod theme;
 
 use app::LocksmithApp;
 use locksmith_core::{
-    IpcStartup, init_single_instance_ipc, install_context_menu, read_and_remove_paths_file,
-    uninstall_context_menu,
+    IpcStartup, init_single_instance_ipc, install_context_menu, install_win11_context_menu,
+    is_win11_context_menu_installed, is_windows_11, read_and_remove_paths_file,
+    uninstall_context_menu, uninstall_win11_context_menu,
 };
 use std::path::PathBuf;
 
@@ -47,15 +48,33 @@ fn parse_args() -> LaunchAction {
 fn main() {
     match parse_args() {
         LaunchAction::InstallContextMenu => {
-            let res = std::env::current_exe()
-                .map_err(locksmith_core::LocksmithError::from)
-                .and_then(|exe| install_context_menu(&exe));
-            match res {
-                Ok(()) => show_message_box(
-                    "File Locksmith",
-                    "Installed \"Unlock with File Locksmith\" in Windows Explorer context menu.",
-                    false,
-                ),
+            let exe = match std::env::current_exe() {
+                Ok(p) => p,
+                Err(err) => {
+                    show_message_box(
+                        "File Locksmith",
+                        &format!("Failed to locate executable:\n{err}"),
+                        true,
+                    );
+                    return;
+                }
+            };
+            let dir = exe.parent().unwrap_or_else(|| std::path::Path::new("."));
+            let use_win11 = is_windows_11() && dir.join("locksmith_shell_ext.dll").exists();
+
+            let msg_res = if use_win11 {
+                install_win11_context_menu(dir).map(|_| {
+                    let _ = uninstall_context_menu();
+                    "Installed \"Unlock with File Locksmith\" in the Windows 11 top-level context menu.\n\nIf it does not appear immediately, restart Windows Explorer (locksmith.exe restart-explorer)."
+                })
+            } else {
+                install_context_menu(&exe).map(|()| {
+                    "Installed \"Unlock with File Locksmith\" in Windows Explorer context menu."
+                })
+            };
+
+            match msg_res {
+                Ok(msg) => show_message_box("File Locksmith", msg, false),
                 Err(err) => show_message_box(
                     "File Locksmith",
                     &format!("Failed to install context menu:\n{err}"),
@@ -63,18 +82,27 @@ fn main() {
                 ),
             }
         }
-        LaunchAction::UninstallContextMenu => match uninstall_context_menu() {
-            Ok(()) => show_message_box(
-                "File Locksmith",
-                "Removed \"Unlock with File Locksmith\" from Windows Explorer context menu.",
-                false,
-            ),
-            Err(err) => show_message_box(
-                "File Locksmith",
-                &format!("Failed to uninstall context menu:\n{err}"),
-                true,
-            ),
-        },
+        LaunchAction::UninstallContextMenu => {
+            let win11_err = if is_win11_context_menu_installed() {
+                uninstall_win11_context_menu().err()
+            } else {
+                None
+            };
+            let classic_res = uninstall_context_menu();
+
+            match (win11_err, classic_res) {
+                (None, Ok(())) => show_message_box(
+                    "File Locksmith",
+                    "Removed \"Unlock with File Locksmith\" from Windows Explorer context menus.",
+                    false,
+                ),
+                (Some(err), _) | (_, Err(err)) => show_message_box(
+                    "File Locksmith",
+                    &format!("Failed to fully uninstall context menu:\n{err}"),
+                    true,
+                ),
+            }
+        }
         LaunchAction::RunGui(paths) => run_gui(paths),
     }
 }

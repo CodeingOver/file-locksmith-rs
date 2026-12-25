@@ -30,7 +30,7 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Run cross-platform unit tests
-        run: cargo test -p locksmith-core -p locksmith-cli
+        run: cargo test -p locksmith-core -p locksmith-cli -p locksmith-shell-ext
 
       - name: Cross-check Windows target
         run: cargo check --workspace --all-targets --target x86_64-pc-windows-gnu
@@ -39,7 +39,7 @@ jobs:
         run: cargo clippy --workspace --all-targets --target x86_64-pc-windows-gnu -- -D warnings
 
   windows-build-and-test:
-    name: Windows MSVC Build & Real Lock Integration Tests
+    name: Windows MSVC Build, Kernel Lock Tests & Win11 MSIX Verification
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -54,26 +54,131 @@ jobs:
       - name: Clippy (Windows MSVC)
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Run unit & real Windows kernel lock integration tests
+      - name: Run unit, COM verb & real Windows kernel lock tests
         run: cargo test --workspace -- --nocapture
 
-      - name: Build release binaries
+      - name: Build release binaries & Win11 shell extension DLL
         run: cargo build --workspace --release
 
-      - name: Package release archive & checksum
+      - name: Pack signed Sparse MSIX, verify DLL exports & smoke-test Appx install
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          $staging = "dist\staging"
-          New-Item -ItemType Directory -Force -Path $staging | Out-Null
+          $ErrorActionPreference = 'Stop'
+
+          # Locate Windows 10/11 SDK tools (makeappx.exe & signtool.exe)
+          $sdkBinRoot = "${env:ProgramFiles(x86)}\Windows Kits\10\bin"
+          $makeappx = Get-ChildItem -Path $sdkBinRoot -Filter "makeappx.exe" -Recurse |
+            Where-Object { $_.FullName -match '\\x64\\makeappx\.exe$' } |
+            Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+          $signtool = Get-ChildItem -Path $sdkBinRoot -Filter "signtool.exe" -Recurse |
+            Where-Object { $_.FullName -match '\\x64\\signtool\.exe$' } |
+            Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+
+          if (-not $makeappx -or -not $signtool) {
+            throw "Windows SDK makeappx.exe or signtool.exe not found under $sdkBinRoot"
+          }
+          Write-Host "Using makeappx : $makeappx"
+          Write-Host "Using signtool : $signtool"
+
+          # Stage release payload
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue dist
+          $staging = Join-Path (Get-Location) "dist\staging"
+          $msixSrc = Join-Path (Get-Location) "dist\msix_src"
+          New-Item -ItemType Directory -Force -Path $staging, "$staging\Assets", $msixSrc, "$msixSrc\Assets" | Out-Null
+
           Copy-Item "target\release\file-locksmith.exe" "$staging\"
           Copy-Item "target\release\locksmith.exe" "$staging\"
+          Copy-Item "target\release\locksmith_shell_ext.dll" "$staging\"
+          Copy-Item "win11\AppxManifest.xml" "$staging\"
+          Copy-Item "win11\Assets\*" "$staging\Assets\"
           Copy-Item "README.md" "$staging\"
           Copy-Item "LICENSE" "$staging\"
-          Compress-Archive -Path "$staging\*" -DestinationPath "dist\file-locksmith-rs-windows-x64.zip" -Force
-          $hash = (Get-FileHash "dist\file-locksmith-rs-windows-x64.zip" -Algorithm SHA256).Hash.ToLower()
+
+          # Build Sparse MSIX (manifest + assets only; external binaries reside beside it)
+          Copy-Item "win11\AppxManifest.xml" "$msixSrc\"
+          Copy-Item "win11\Assets\*" "$msixSrc\Assets\"
+          $msixPath = Join-Path $staging "FileLocksmithContextMenu.msix"
+          & $makeappx pack /o /h SHA256 /d $msixSrc /p $msixPath /nv
+          if ($LASTEXITCODE -ne 0) { throw "makeappx pack failed with exit code $LASTEXITCODE" }
+
+          # Create self-signed Code Signing cert (CN=CodeingOver), sign MSIX, export public .cer only
+          $cert = New-SelfSignedCertificate `
+            -Type Custom `
+            -Subject "CN=CodeingOver" `
+            -KeyUsage DigitalSignature `
+            -FriendlyName "File Locksmith (Rust) Context Menu Signing" `
+            -CertStoreLocation "Cert:\CurrentUser\My" `
+            -TextExtension @("2.5.29.37={text}1.3.6.1.5.5.7.3.3", "2.5.29.19={text}") `
+            -NotAfter (Get-Date).AddYears(10)
+
+          $cerPath = Join-Path $staging "FileLocksmithContextMenu.cer"
+          Export-Certificate -Cert $cert -FilePath $cerPath | Out-Null
+
+          & $signtool sign /fd SHA256 /sha1 $cert.Thumbprint $msixPath
+          if ($LASTEXITCODE -ne 0) { throw "signtool sign failed with exit code $LASTEXITCODE" }
+
+          # Remove private key immediately so only the public .cer is shipped
+          Remove-Item "Cert:\CurrentUser\My\$($cert.Thumbprint)" -Force
+
+          # Verify COM DLL exports DllGetClassObject and DllCanUnloadNow at runtime
+          Add-Type -TypeDefinition @"
+          using System;
+          using System.Runtime.InteropServices;
+          public static class DllVerifier {
+              [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+              public static extern IntPtr LoadLibraryW(string lpLibFileName);
+              [DllImport("kernel32.dll", CharSet = CharSet.Ansi, SetLastError = true)]
+              public static extern IntPtr GetProcAddress(IntPtr hModule, string lpProcName);
+              [DllImport("kernel32.dll", SetLastError = true)]
+              public static extern bool FreeLibrary(IntPtr hModule);
+          }
+          "@
+          $dllPath = Join-Path $staging "locksmith_shell_ext.dll"
+          $hMod = [DllVerifier]::LoadLibraryW($dllPath)
+          if ($hMod -eq [IntPtr]::Zero) { throw "Failed to LoadLibraryW($dllPath)" }
+          $pGet = [DllVerifier]::GetProcAddress($hMod, "DllGetClassObject")
+          $pUnload = [DllVerifier]::GetProcAddress($hMod, "DllCanUnloadNow")
+          [void][DllVerifier]::FreeLibrary($hMod)
+          if ($pGet -eq [IntPtr]::Zero -or $pUnload -eq [IntPtr]::Zero) {
+            throw "Missing required COM DLL exports (DllGetClassObject=$pGet, DllCanUnloadNow=$pUnload)"
+          }
+          Write-Host "Verified COM exports in locksmith_shell_ext.dll: DllGetClassObject & DllCanUnloadNow OK"
+
+          # End-to-end smoke test: register signed Sparse MSIX via locksmith.exe install --mode win11,
+          # verify Appx package & status detection, then cleanly uninstall.
+          & (Join-Path $staging "locksmith.exe") install --mode win11
+          if ($LASTEXITCODE -ne 0) { throw "locksmith.exe install --mode win11 failed" }
+
+          $pkg = Get-AppxPackage -Name "CodeingOver.FileLocksmithRs.ContextMenu"
+          if (-not $pkg) { throw "Appx package CodeingOver.FileLocksmithRs.ContextMenu not registered!" }
+          Write-Host "Verified Appx package registered: $($pkg.PackageFullName)"
+
+          $statusJson = & (Join-Path $staging "locksmith.exe") status --json | ConvertFrom-Json
+          if (-not $statusJson.win11_context_menu_installed) {
+            throw "Expected win11_context_menu_installed == true in locksmith status"
+          }
+
+          & (Join-Path $staging "locksmith.exe") uninstall
+          if ($LASTEXITCODE -ne 0) { throw "locksmith.exe uninstall failed" }
+
+          $statusAfter = & (Join-Path $staging "locksmith.exe") status --json | ConvertFrom-Json
+          if ($statusAfter.win11_context_menu_installed) {
+            throw "Expected win11_context_menu_installed == false after uninstall"
+          }
+          Write-Host "Verified Win11 Sparse MSIX install & uninstall lifecycle OK"
+
+          # Package release zip & SHA256 checksum
+          $zipPath = Join-Path (Get-Location) "dist\file-locksmith-rs-windows-x64.zip"
+          Compress-Archive -Path "$staging\*" -DestinationPath $zipPath -Force
+          $hash = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLower()
           "$hash  file-locksmith-rs-windows-x64.zip" | Out-File -Encoding ascii "dist\SHA256SUMS.txt"
-          Get-Item "target\release\file-locksmith.exe", "target\release\locksmith.exe", "dist\file-locksmith-rs-windows-x64.zip" | Select-Object Name, Length
+
+          Get-Item `
+            "target\release\file-locksmith.exe", `
+            "target\release\locksmith.exe", `
+            "target\release\locksmith_shell_ext.dll", `
+            $msixPath, `
+            $zipPath | Select-Object Name, Length
 
       - name: Upload Windows binaries artifact
         uses: actions/upload-artifact@v4

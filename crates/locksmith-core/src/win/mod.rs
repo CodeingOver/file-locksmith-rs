@@ -9,6 +9,7 @@ mod process;
 mod registry;
 mod restart_mgr;
 mod theme;
+mod win11_menu;
 mod worker;
 
 use crate::matcher::{PathMatcher, TargetEntry, normalize_windows_path};
@@ -25,6 +26,10 @@ pub use process::{
 };
 pub use registry::{install_context_menu, is_context_menu_installed, uninstall_context_menu};
 pub use theme::is_windows_dark_mode;
+pub use win11_menu::{
+    install_win11_context_menu, is_developer_mode_enabled, is_win11_context_menu_installed,
+    is_windows_11, uninstall_win11_context_menu,
+};
 
 #[derive(Default)]
 struct MergedLock {
