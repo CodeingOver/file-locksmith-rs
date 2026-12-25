@@ -10,7 +10,7 @@ Dự án được tổ chức thành 4 crate độc lập nhằm tách biệt r�
 | :--- | :--- | :--- |
 | `crates/locksmith-core` | Thư viện nội bộ | Bộ quét khóa đa tầng (Kernel Handle, Loaded Module, Restart Manager), chuẩn hóa đường dẫn NT, phân loại rủi ro tiến trình, trích xuất biểu tượng, đăng ký Registry `HKCU`, đăng ký Sparse MSIX Windows 11 và Named Pipe IPC. |
 | `crates/locksmith-cli` | `locksmith.exe` | Ứng dụng dòng lệnh (console subsystem) dùng `clap`, đảm bảo pipe `stdout`/`stderr` và mã thoát chuẩn trên PowerShell/`cmd.exe`. |
-| `crates/locksmith-gui` | `file-locksmith.exe` | Ứng dụng giao diện Windows (GUI subsystem `#![windows_subsystem = "windows"]`) dùng `eframe`/`egui` theo phong cách Fluent Dark/Light, không làm nháy cửa sổ dòng lệnh khi gọi từ Explorer. |
+| `crates/locksmith-gui` | `file-locksmith.exe` | Ứng dụng giao diện Windows (GUI subsystem `#![windows_subsystem = "windows"]`) dùng `eframe`/`egui` với bộ dựng nhẹ `glow` (OpenGL) theo phong cách Fluent Dark/Light, không làm nháy cửa sổ dòng lệnh khi gọi từ Explorer. |
 | `crates/locksmith-shell-ext` | `locksmith_shell_ext.dll` | COM Shell Extension (`IExplorerCommand` + `IObjectWithSite` + `IClassFactory`) kết hợp Sparse MSIX (`win11/AppxManifest.xml`) để hiển thị trực tiếp trên menu chuột phải mới của Windows 11. |
 
 ## 2. Cơ chế dò khóa đa tầng

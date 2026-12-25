@@ -377,6 +377,19 @@ impl LocksmithApp {
                     self.start_scan(ctx);
                 }
 
+                // Compact Restart as administrator button (matches PowerToys top toolbar; hidden when elevated)
+                if !self.elevated
+                    && !self.target_paths.is_empty()
+                    && ui
+                        .button("Restart as administrator")
+                        .on_hover_text(
+                            "Reopen elevated via UAC to inspect Administrator and SYSTEM processes",
+                        )
+                        .clicked()
+                {
+                    self.handle_elevate(ctx);
+                }
+
                 // End all (safe: normal processes only)
                 let normal_count = self
                     .report
@@ -426,42 +439,6 @@ impl LocksmithApp {
                 });
             });
         }
-    }
-
-    fn render_elevation_banner(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
-        if self.elevated || self.target_paths.is_empty() {
-            return;
-        }
-
-        Frame::NONE
-            .fill(self.palette.banner_bg)
-            .stroke(Stroke::new(1.0, self.palette.banner_border))
-            .corner_radius(CornerRadius::same(6))
-            .inner_margin(Margin::symmetric(12, 8))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(
-                            "Not running as administrator. Some elevated or system processes may not appear.",
-                        )
-                        .size(12.5)
-                        .color(self.palette.text_primary),
-                    );
-
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let btn = egui::Button::new(
-                            RichText::new("Restart as administrator")
-                                .strong()
-                                .color(self.palette.accent_text),
-                        )
-                        .fill(self.palette.accent);
-                        if ui.add(btn).clicked() {
-                            self.handle_elevate(ctx);
-                        }
-                    });
-                });
-            });
-        ui.add_space(6.0);
     }
 
     fn render_empty_dropzone(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
@@ -954,7 +931,6 @@ impl eframe::App for LocksmithApp {
                 bottom: 12,
             }))
             .show(ui, |ui| {
-                self.render_elevation_banner(&ctx, ui);
                 if self.target_paths.is_empty() {
                     self.render_empty_dropzone(&ctx, ui);
                 } else {

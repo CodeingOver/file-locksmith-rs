@@ -13,7 +13,6 @@ pub struct FluentPalette {
     pub accent: Color32,
     pub accent_text: Color32,
     pub banner_bg: Color32,
-    pub banner_border: Color32,
     pub warning_bg: Color32,
     pub warning_text: Color32,
     pub danger_bg: Color32,
@@ -34,7 +33,6 @@ impl FluentPalette {
             accent: Color32::from_rgb(96, 205, 255), // #60CDFF Win11 Dark Accent
             accent_text: Color32::from_rgb(16, 16, 16),
             banner_bg: Color32::from_rgb(39, 52, 66),
-            banner_border: Color32::from_rgb(66, 110, 148),
             warning_bg: Color32::from_rgb(67, 53, 25),
             warning_text: Color32::from_rgb(252, 225, 0),
             danger_bg: Color32::from_rgb(196, 43, 28), // #C42B1C Fluent Critical
@@ -55,7 +53,6 @@ impl FluentPalette {
             accent: Color32::from_rgb(0, 103, 192), // #0067C0 Win11 Light Accent
             accent_text: Color32::WHITE,
             banner_bg: Color32::from_rgb(232, 243, 252),
-            banner_border: Color32::from_rgb(166, 206, 238),
             warning_bg: Color32::from_rgb(255, 244, 206),
             warning_text: Color32::from_rgb(157, 93, 0),
             danger_bg: Color32::from_rgb(196, 43, 28),

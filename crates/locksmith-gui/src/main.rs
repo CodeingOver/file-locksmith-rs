@@ -116,8 +116,10 @@ fn run_gui(paths: Vec<PathBuf>) {
     };
 
     let native_options = eframe::NativeOptions {
+        renderer: eframe::Renderer::Glow,
         viewport: egui::ViewportBuilder::default()
             .with_title("File Locksmith")
+            .with_icon(std::sync::Arc::new(build_window_icon()))
             .with_inner_size([740.0, 520.0])
             .with_min_inner_size([560.0, 380.0]),
         ..Default::default()
@@ -128,6 +130,57 @@ fn run_gui(paths: Vec<PathBuf>) {
         native_options,
         Box::new(move |cc| Ok(Box::new(LocksmithApp::new(cc, paths, ipc_rx, ipc_guard)))),
     );
+}
+
+/// Generates the 32x32 RGBA Fluent blue padlock icon for the window titlebar and Alt+Tab switcher.
+fn build_window_icon() -> egui::IconData {
+    const SIZE: u32 = 32;
+    let mut rgba = Vec::with_capacity((SIZE * SIZE * 4) as usize);
+
+    for y in 0..SIZE {
+        let ny = (y as f32 + 0.5) / SIZE as f32;
+        for x in 0..SIZE {
+            let nx = (x as f32 + 0.5) / SIZE as f32;
+            let (mut r, mut g, mut b, mut a) = (0u8, 0u8, 0u8, 0u8);
+
+            // Shackle arch
+            let dist = ((nx - 0.5).powi(2) + (ny - 0.36).powi(2)).sqrt();
+            let in_arch = ny <= 0.44 && (0.16..=0.25).contains(&dist);
+            let in_left_leg = (0.25..=0.34).contains(&nx) && (0.36..=0.50).contains(&ny);
+            let in_right_leg = (0.66..=0.75).contains(&nx) && (0.36..=0.50).contains(&ny);
+            if in_arch || in_left_leg || in_right_leg {
+                (r, g, b, a) = (96, 205, 255, 255);
+            }
+
+            // Rounded padlock body
+            let (bx0, bx1, by0, by1, rad) = (0.16f32, 0.84f32, 0.44f32, 0.90f32, 0.10f32);
+            if (bx0..=bx1).contains(&nx) && (by0..=by1).contains(&ny) {
+                let dx = (bx0 + rad - nx).max(0.0).max(nx - (bx1 - rad));
+                let dy = (by0 + rad - ny).max(0.0).max(ny - (by1 - rad));
+                if dx * dx + dy * dy <= rad * rad {
+                    let t = (ny - by0) / (by1 - by0);
+                    r = 0;
+                    g = (120.0 * (1.0 - t) + 90.0 * t) as u8;
+                    b = (212.0 * (1.0 - t) + 175.0 * t) as u8;
+                    a = 255;
+
+                    let kh_dist = ((nx - 0.5).powi(2) + (ny - 0.63).powi(2)).sqrt();
+                    let in_slot = (0.465..=0.535).contains(&nx) && (0.64..=0.78).contains(&ny);
+                    if kh_dist <= 0.075 || in_slot {
+                        (r, g, b, a) = (243, 248, 255, 255);
+                    }
+                }
+            }
+
+            rgba.extend_from_slice(&[r, g, b, a]);
+        }
+    }
+
+    egui::IconData {
+        rgba,
+        width: SIZE,
+        height: SIZE,
+    }
 }
 
 #[cfg(windows)]
