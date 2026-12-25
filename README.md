@@ -11,7 +11,7 @@ Công cụ tìm và giải phóng tệp tin hoặc thư mục đang bị khóa t
   - Quét thư mục đệ quy, bao gồm cả tệp con bên trong và tiến trình đang đặt thư mục làm việc hiện tại (`CWD`).
   - Quét các mô-đun `.exe` / `.dll` đang nạp trong bộ nhớ (`EnumProcessModulesEx`).
   - Kết hợp thêm **Windows Restart Manager API** cho tệp lẻ để tăng độ phủ khi chạy không có quyền Quản trị.
-- **Nâng quyền UAC (`Restart as administrator`):** Hỗ trợ khởi chạy lại với quyền Quản trị viên kèm `SeDebugPrivilege` để phát hiện các tiến trình của hệ thống hoặc người dùng khác.
+- **Luôn chạy quyền Quản trị viên (Administrator):** `file-locksmith.exe` yêu cầu `requireAdministrator` và được mở qua `ShellExecuteExW("runas")`, tự động kích hoạt `SeDebugPrivilege` để phát hiện đầy đủ tiến trình của hệ thống, dịch vụ và người dùng khác.
 - **Giao diện Fluent Dark/Light (`file-locksmith.exe`):**
   - Tự động đồng bộ chế độ Sáng/Tối theo cài đặt Windows, hiển thị biểu tượng ứng dụng gốc, `PID`, tài khoản sở hữu, danh sách tệp đang bị giữ (mở rộng/thu gọn).
   - Hỗ trợ tìm kiếm/lọc nhanh, mở thư mục chứa tệp `.exe` (`Open file location`), sao chép `PID`/đường dẫn và kéo-thả tệp/thư mục trực tiếp vào cửa sổ.

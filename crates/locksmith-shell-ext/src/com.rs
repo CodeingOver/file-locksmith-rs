@@ -3,9 +3,7 @@
 use crate::MENU_TITLE;
 use std::ffi::{OsStr, c_void};
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 use windows::Win32::Foundation::{
@@ -16,12 +14,13 @@ use windows::Win32::System::Com::{IBindCtx, IClassFactory, IClassFactory_Impl, I
 use windows::Win32::System::LibraryLoader::{DisableThreadLibraryCalls, GetModuleFileNameW};
 use windows::Win32::System::Ole::{IObjectWithSite, IObjectWithSite_Impl};
 use windows::Win32::System::SystemServices::{DLL_PROCESS_ATTACH, SFGAO_FILESYSTEM};
-use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 use windows::Win32::UI::Shell::{
     ECF_DEFAULT, ECS_ENABLED, ECS_HIDDEN, IEnumExplorerCommand, IExplorerCommand,
-    IExplorerCommand_Impl, IFolderView, IShellBrowser, IShellItem, IShellItemArray, SHStrDupW,
-    SID_STopLevelBrowser, SIGDN_FILESYSPATH,
+    IExplorerCommand_Impl, IFolderView, IShellBrowser, IShellItem, IShellItemArray,
+    SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, SHStrDupW, SID_STopLevelBrowser, SIGDN_FILESYSPATH,
+    ShellExecuteExW,
 };
+use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows_core::{
     BOOL, GUID, HRESULT, IUnknown, Interface, PCWSTR, PWSTR, Ref, Result as WinResult, implement,
 };
@@ -339,11 +338,9 @@ impl IExplorerCommand_Impl for FileLocksmithCommand_Impl {
         let paths_file =
             write_temp_paths_file(&paths).map_err(|_| windows_core::Error::from(E_INVALIDARG))?;
 
-        let _ = Command::new(&gui_exe)
-            .arg("--paths-file")
-            .arg(&paths_file)
-            .creation_flags(CREATE_NO_WINDOW.0)
-            .spawn();
+        if !launch_elevated_gui(&gui_exe, &paths_file) {
+            let _ = std::fs::remove_file(&paths_file);
+        }
 
         Ok(())
     }
@@ -355,6 +352,28 @@ impl IExplorerCommand_Impl for FileLocksmithCommand_Impl {
     fn EnumSubCommands(&self) -> WinResult<IEnumExplorerCommand> {
         Err(E_NOTIMPL.into())
     }
+}
+
+fn launch_elevated_gui(gui_exe: &Path, paths_file: &Path) -> bool {
+    let verb = to_wide_null("runas");
+    let file = to_wide_null(gui_exe.as_os_str());
+    let params = to_wide_null(format!("--paths-file \"{}\"", paths_file.to_string_lossy()));
+    let work_dir = gui_exe.parent().map(|p| to_wide_null(p.as_os_str()));
+
+    let mut sei = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOASYNC,
+        lpVerb: PCWSTR(verb.as_ptr()),
+        lpFile: PCWSTR(file.as_ptr()),
+        lpParameters: PCWSTR(params.as_ptr()),
+        lpDirectory: work_dir
+            .as_ref()
+            .map_or(PCWSTR::null(), |d| PCWSTR(d.as_ptr())),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+
+    unsafe { ShellExecuteExW(&mut sei).is_ok() }
 }
 
 fn shell_item_to_path(item: &IShellItem) -> Option<PathBuf> {
