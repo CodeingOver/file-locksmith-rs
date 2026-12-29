@@ -196,6 +196,11 @@ jobs:
           if (-not $statusJson.install_files_ok) {
             throw "Expected install_files_ok == true in locksmith status, missing: $($statusJson.missing_files -join ', ')"
           }
+          $expectedShortSha = $env:GITHUB_SHA.Substring(0, 7).ToLowerInvariant()
+          if ($statusJson.commit -ne $expectedShortSha) {
+            throw "Expected embedded commit '$expectedShortSha' in locksmith status, got '$($statusJson.commit)'"
+          }
+          Write-Host "Verified embedded build version: $($statusJson.version_full)"
 
           & (Join-Path $staging "locksmith.exe") uninstall
           if ($LASTEXITCODE -ne 0) { throw "locksmith.exe uninstall failed" }

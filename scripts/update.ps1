@@ -2,19 +2,20 @@
 .SYNOPSIS
     Fast 1-command updater for file-locksmith-rs on Windows.
 .DESCRIPTION
-    Downloads the latest verified Windows x64 release from GitHub Releases, checks its SHA-256
-    checksum, safely swaps locked DLL/EXE files via atomic rename (*.old), and checks installation
-    health without embedding any networking code inside file-locksmith.exe or locksmith.exe.
+    Compares the installed build commit against the latest GitHub Release before downloading,
+    verifies the SHA-256 checksum, safely swaps locked DLL/EXE files via atomic rename (*.old),
+    and reports installation health without embedding any networking code inside the binaries.
 .EXAMPLE
     .\update.ps1
 .EXAMPLE
-    .\update.ps1 -RestartExplorer
+    .\update.ps1 -Force -RestartExplorer
 .EXAMPLE
     .\update.ps1 -Tag v0.1.0
 #>
 [CmdletBinding()]
 param(
     [string]$Tag = "",
+    [switch]$Force,
     [switch]$RestartExplorer,
     [switch]$SkipVerify
 )
@@ -56,6 +57,35 @@ function Copy-ReplaceSafe {
     }
 }
 
+function Resolve-ReleaseShortSha {
+    param([Parameter(Mandatory)]$Release)
+
+    try {
+        $refUrl = "https://api.github.com/repos/$Repo/git/ref/tags/$($Release.tag_name)"
+        $ref = Invoke-RestMethod -Uri $refUrl -Headers $Headers
+        $sha = $ref.object.sha
+        if ($ref.object.type -eq "tag" -and $ref.object.url) {
+            $tagObj = Invoke-RestMethod -Uri $ref.object.url -Headers $Headers
+            if ($tagObj.object.sha) {
+                $sha = $tagObj.object.sha
+            }
+        }
+        if ($sha -and $sha.Length -ge 7) {
+            return $sha.Substring(0, 7).ToLowerInvariant()
+        }
+    } catch {
+        # Fall back to parsing commit SHA from release name/body below.
+    }
+
+    foreach ($text in @($Release.name, $Release.body)) {
+        if ($text -and ($text -match '(?:-\s*|commit\s+`)([0-9a-fA-F]{7,40})')) {
+            return $Matches[1].Substring(0, 7).ToLowerInvariant()
+        }
+    }
+
+    return $null
+}
+
 Write-Host "Checking GitHub Releases for $Repo..." -ForegroundColor Cyan
 
 # Clean up leftover *.old files from any previous update.
@@ -85,7 +115,44 @@ if (-not $zipAsset) {
     throw "Release '$($release.tag_name)' does not contain asset '$ZipName'."
 }
 
-Write-Host "Found release : $($release.tag_name) (published $($release.published_at))" -ForegroundColor Green
+$remoteShortSha = Resolve-ReleaseShortSha -Release $release
+$remoteLabel = if ($remoteShortSha) {
+    "$($release.tag_name) ($remoteShortSha, published $($release.published_at))"
+} else {
+    "$($release.tag_name) (published $($release.published_at))"
+}
+
+$locksmithCli = Join-Path $InstallDir "locksmith.exe"
+$localStatus = $null
+if (Test-Path -LiteralPath $locksmithCli) {
+    try {
+        $localStatus = & $locksmithCli status --json | ConvertFrom-Json
+    } catch {
+        $localStatus = $null
+    }
+}
+
+if ($localStatus -and $localStatus.version_full) {
+    Write-Host "Local version  : $($localStatus.version_full)"
+}
+Write-Host "Remote release : $remoteLabel" -ForegroundColor Cyan
+
+if (
+    -not $Force -and
+    $remoteShortSha -and
+    $localStatus -and
+    $localStatus.commit -and
+    $localStatus.commit -ne "unknown" -and
+    ($localStatus.commit.ToLowerInvariant() -eq $remoteShortSha)
+) {
+    if ($localStatus.install_files_ok -eq $true) {
+        Write-Host ""
+        Write-Host "Already up to date ($($localStatus.version_full))." -ForegroundColor Green
+        Write-Host "Use .\update.ps1 -Force to reinstall anyway." -ForegroundColor DarkGray
+        return
+    }
+    Write-Host "Installed commit matches ($remoteShortSha) but required files are missing — repairing..." -ForegroundColor Yellow
+}
 
 $tempRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("file-locksmith-update-" + [Guid]::NewGuid().ToString("N"))
 $zipPath = Join-Path $tempRoot $ZipName
@@ -132,7 +199,6 @@ try {
         Copy-ReplaceSafe -Source $_.FullName -Destination $destPath
     }
 
-    $locksmithCli = Join-Path $InstallDir "locksmith.exe"
     if (Test-Path -LiteralPath $locksmithCli) {
         $status = & $locksmithCli status --json | ConvertFrom-Json
 

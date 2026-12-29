@@ -49,8 +49,9 @@ Mỗi bản dựng đậu trên nhánh `main` được tự động xuất bản
 .\update.ps1
 ```
 
-- Tự tải bản mới nhất, đối chiếu mã băm **SHA-256**, tự đổi tên các tệp đang bị giữ khóa sang `.old` rồi thay thế an toàn mà không cần nhúng mã tải mạng vào `.exe`.
-- Thêm `-RestartExplorer` nếu muốn tự động khởi động lại Explorer ngay sau khi cập nhật.
+- Tự so sánh mã commit đang cài với bản phát hành mới nhất (nếu đã khớp và đủ tệp sẽ báo `Already up to date`, không tải lại thừa; hỗ trợ `-Force` để cài đè bắt buộc).
+- Đối chiếu mã băm **SHA-256**, tự đổi tên các tệp đang bị giữ khóa sang `.old` rồi thay thế an toàn mà không cần nhúng mã tải mạng vào `.exe`.
+- Thêm `-RestartExplorer` nếu muốn tự động khởi động lại Explorer ngay sau khi cập nhật. Dùng `.\locksmith.exe --version` hoặc `.\locksmith.exe status` để xem phiên bản kèm mã commit và ngày build.
 
 ## Ký số cố định bằng chứng chỉ cá nhân (Tùy chọn)
 

@@ -884,16 +884,27 @@ impl LocksmithApp {
                 );
             }
 
-            if let Some(toast) = &self.toast {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if let Some(toast) = &self.toast {
                     let color = if toast.is_error {
                         self.palette.danger_text
                     } else {
                         self.palette.accent
                     };
                     ui.label(RichText::new(&toast.message).size(12.0).color(color));
-                });
-            }
+                } else {
+                    ui.label(
+                        RichText::new(format!(
+                            "v{} ({})",
+                            locksmith_core::BUILD_VERSION,
+                            locksmith_core::BUILD_COMMIT
+                        ))
+                        .size(11.0)
+                        .color(self.palette.text_secondary),
+                    )
+                    .on_hover_text(format!("Build: {}", locksmith_core::BUILD_VERSION_FULL));
+                }
+            });
         });
     }
 }

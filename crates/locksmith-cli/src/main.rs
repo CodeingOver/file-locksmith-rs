@@ -1,10 +1,10 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use locksmith_core::{
-    LockSource, LockingProcess, ProcessRisk, ScanOptions, Win11InstallMethod, check_install_files,
-    install_context_menu, install_win11_context_menu, is_context_menu_installed,
-    is_developer_mode_enabled, is_elevated, is_win11_context_menu_installed, is_windows_11,
-    restart_explorer, risk_warning, scan_paths, terminate_process_checked, uninstall_context_menu,
-    uninstall_win11_context_menu,
+    BUILD_COMMIT, BUILD_DATE, BUILD_VERSION, BUILD_VERSION_FULL, LockSource, LockingProcess,
+    ProcessRisk, ScanOptions, Win11InstallMethod, check_install_files, install_context_menu,
+    install_win11_context_menu, is_context_menu_installed, is_developer_mode_enabled, is_elevated,
+    is_win11_context_menu_installed, is_windows_11, restart_explorer, risk_warning, scan_paths,
+    terminate_process_checked, uninstall_context_menu, uninstall_win11_context_menu,
 };
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -26,7 +26,7 @@ enum InstallMode {
 #[derive(Debug, Parser)]
 #[command(
     name = "locksmith",
-    version,
+    version = BUILD_VERSION_FULL,
     about = "Zero-background-RAM Windows File Locksmith CLI"
 )]
 struct Cli {
@@ -422,6 +422,10 @@ fn run(cli: Cli) -> ExitCode {
                 println!(
                     "{}",
                     serde_json::json!({
+                        "version": BUILD_VERSION,
+                        "commit": BUILD_COMMIT,
+                        "build_date": BUILD_DATE,
+                        "version_full": BUILD_VERSION_FULL,
                         "elevated": elevated,
                         "windows_11": win11,
                         "developer_mode": dev_mode,
@@ -433,6 +437,7 @@ fn run(cli: Cli) -> ExitCode {
                     })
                 );
             } else {
+                println!("Version                  : {BUILD_VERSION_FULL}");
                 println!(
                     "Administrator privileges : {}",
                     if elevated { "Yes" } else { "No" }

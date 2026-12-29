@@ -19,6 +19,15 @@ use thiserror::Error;
 
 pub use safety::{classify_process, risk_warning};
 
+/// Semantic package version from `Cargo.toml` (e.g. `0.1.0`).
+pub const BUILD_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// 7-character Git commit SHA embedded at build time (e.g. `a3827bb`).
+pub const BUILD_COMMIT: &str = env!("LOCKSMITH_GIT_SHA");
+/// UTC build date in `YYYY-MM-DD` format.
+pub const BUILD_DATE: &str = env!("LOCKSMITH_BUILD_DATE");
+/// Full human-readable version string (e.g. `0.1.0 (a3827bb, 2026-12-29)`).
+pub const BUILD_VERSION_FULL: &str = env!("LOCKSMITH_VERSION_FULL");
+
 #[derive(Debug, Error)]
 pub enum LocksmithError {
     #[error("No valid target paths were provided")]
@@ -522,5 +531,17 @@ mod tests {
         assert!(complete.all_missing().is_empty());
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn build_metadata_has_valid_format() {
+        assert!(!BUILD_VERSION.is_empty());
+        assert!(!BUILD_COMMIT.is_empty());
+        assert_eq!(BUILD_DATE.len(), 10);
+        assert_eq!(&BUILD_DATE[4..5], "-");
+        assert_eq!(&BUILD_DATE[7..8], "-");
+        assert!(BUILD_VERSION_FULL.contains(BUILD_VERSION));
+        assert!(BUILD_VERSION_FULL.contains(BUILD_COMMIT));
+        assert!(BUILD_VERSION_FULL.contains(BUILD_DATE));
     }
 }
