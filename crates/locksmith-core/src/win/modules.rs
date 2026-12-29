@@ -28,11 +28,16 @@ pub struct RawProcessEntry {
 /// Enumerates all running Windows processes using `NtQuerySystemInformation(SystemProcessInformation)`.
 pub fn enumerate_processes() -> Result<Vec<RawProcessEntry>> {
     let buf = nt_query_system_information_loop(SYSTEM_PROCESS_INFORMATION_CLASS, 512 * 1024)?;
+    let byte_len = buf.len() * std::mem::size_of::<u64>();
+    let base_ptr = buf.as_ptr().cast::<u8>();
+    let min_entry_size = std::mem::size_of::<SystemProcessInformation>();
     let mut result = Vec::new();
     let mut offset = 0usize;
 
-    while offset + std::mem::size_of::<SystemProcessInformation>() <= buf.len() {
-        let info = unsafe { &*(buf.as_ptr().add(offset).cast::<SystemProcessInformation>()) };
+    while offset + min_entry_size <= byte_len {
+        let info = unsafe {
+            std::ptr::read_unaligned(base_ptr.add(offset).cast::<SystemProcessInformation>())
+        };
         let pid = info.unique_process_id as usize as u32;
         let name = unsafe { info.image_name.to_string_lossy() };
         let display_name = if name.is_empty() {
@@ -54,10 +59,14 @@ pub fn enumerate_processes() -> Result<Vec<RawProcessEntry>> {
             exe_path,
         });
 
-        if info.next_entry_offset == 0 {
+        let step = info.next_entry_offset as usize;
+        if step == 0 || step < min_entry_size {
             break;
         }
-        offset = offset.saturating_add(info.next_entry_offset as usize);
+        let Some(next_offset) = offset.checked_add(step) else {
+            break;
+        };
+        offset = next_offset;
     }
 
     Ok(result)
@@ -141,6 +150,7 @@ fn match_module_path_cached(
 }
 
 fn enumerate_process_modules(pid: u32) -> Vec<String> {
+    const MAX_RETRIES: usize = 4;
     let raw = unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, 0, pid) };
     let Some(handle) = OwnedHandle::from_raw(raw) else {
         return Vec::new();
@@ -149,7 +159,7 @@ fn enumerate_process_modules(pid: u32) -> Vec<String> {
     let mut modules: Vec<HMODULE> = vec![std::ptr::null_mut(); 256];
     let mut needed: u32 = 0;
 
-    loop {
+    for attempt in 0..MAX_RETRIES {
         let byte_size = (modules.len() * std::mem::size_of::<HMODULE>()) as u32;
         let ok = unsafe {
             EnumProcessModulesEx(
@@ -164,27 +174,41 @@ fn enumerate_process_modules(pid: u32) -> Vec<String> {
             return Vec::new();
         }
         let count = (needed as usize) / std::mem::size_of::<HMODULE>();
-        if count > modules.len() {
-            modules.resize(count, std::ptr::null_mut());
-            continue;
+        if count <= modules.len() {
+            modules.truncate(count);
+            break;
         }
-        modules.truncate(count);
-        break;
+        if attempt + 1 == MAX_RETRIES {
+            // Keep what fit in the buffer on the final retry rather than looping forever.
+            break;
+        }
+        modules.resize(count, std::ptr::null_mut());
     }
 
-    let mut path_buf = vec![0u16; 1024];
+    let mut path_buf = vec![0u16; 4096];
     let mut out = Vec::with_capacity(modules.len());
     for hmod in modules {
-        let len = unsafe {
+        let mut len = unsafe {
             GetModuleFileNameExW(
                 handle.raw(),
                 hmod,
                 path_buf.as_mut_ptr(),
                 path_buf.len() as u32,
             )
-        };
+        } as usize;
+        if len >= path_buf.len() - 1 && path_buf.len() < 32768 {
+            path_buf.resize(32768, 0);
+            len = unsafe {
+                GetModuleFileNameExW(
+                    handle.raw(),
+                    hmod,
+                    path_buf.as_mut_ptr(),
+                    path_buf.len() as u32,
+                )
+            } as usize;
+        }
         if len > 0 {
-            out.push(wide_buf_to_string(&path_buf[..len as usize]));
+            out.push(wide_buf_to_string(&path_buf[..len.min(path_buf.len())]));
         }
     }
     out

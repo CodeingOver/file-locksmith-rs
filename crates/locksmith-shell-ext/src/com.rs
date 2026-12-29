@@ -2,13 +2,14 @@
 
 use crate::MENU_TITLE;
 use std::ffi::{OsStr, c_void};
+use std::io::Write;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use windows::Win32::Foundation::{
     CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL,
-    E_POINTER, HINSTANCE, HMODULE, S_FALSE, S_OK,
+    E_POINTER, ERROR_CANCELLED, HINSTANCE, HMODULE, S_FALSE, S_OK,
 };
 use windows::Win32::System::Com::{IBindCtx, IClassFactory, IClassFactory_Impl, IServiceProvider};
 use windows::Win32::System::LibraryLoader::{DisableThreadLibraryCalls, GetModuleFileNameW};
@@ -17,10 +18,12 @@ use windows::Win32::System::SystemServices::{DLL_PROCESS_ATTACH, SFGAO_FILESYSTE
 use windows::Win32::UI::Shell::{
     ECF_DEFAULT, ECS_ENABLED, ECS_HIDDEN, IEnumExplorerCommand, IExplorerCommand,
     IExplorerCommand_Impl, IFolderView, IShellBrowser, IShellItem, IShellItemArray,
-    SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, SHStrDupW, SID_STopLevelBrowser, SIGDN_FILESYSPATH,
-    ShellExecuteExW,
+    SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, SHStrDupW, SID_STopLevelBrowser,
+    SIGDN_FILESYSPATH, ShellExecuteExW,
 };
-use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows::Win32::UI::WindowsAndMessaging::{
+    MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MessageBoxW, SW_SHOWNORMAL,
+};
 use windows_core::{
     BOOL, GUID, HRESULT, IUnknown, Interface, PCWSTR, PWSTR, Ref, Result as WinResult, implement,
 };
@@ -328,18 +331,45 @@ impl IExplorerCommand_Impl for FileLocksmithCommand_Impl {
         }
 
         let Some(dir) = module_directory() else {
+            show_error_box(
+                "File Locksmith",
+                "Could not locate the File Locksmith installation directory.",
+            );
             return Ok(());
         };
         let gui_exe = dir.join("file-locksmith.exe");
-        if !gui_exe.exists() {
+        if !gui_exe.is_file() {
+            show_error_box(
+                "File Locksmith — Missing File",
+                &format!(
+                    "Could not find file-locksmith.exe in:\n{}\n\n\
+                     This usually happens if Windows Security (Defender) quarantined the file or the folder was moved.\n\n\
+                     How to fix:\n\
+                     1. Check Windows Security -> Protection history to restore file-locksmith.exe (or add an exclusion for this folder).\n\
+                     2. Or run .\\update.ps1 / re-extract the release package into this folder.",
+                    dir.display()
+                ),
+            );
             return Ok(());
         }
 
         let paths_file =
             write_temp_paths_file(&paths).map_err(|_| windows_core::Error::from(E_INVALIDARG))?;
 
-        if !launch_elevated_gui(&gui_exe, &paths_file) {
+        if let Err(err) = launch_elevated_gui(&gui_exe, &paths_file) {
             let _ = std::fs::remove_file(&paths_file);
+            // Stay silent if the user intentionally clicked "No" on the UAC prompt.
+            if err.code() != ERROR_CANCELLED.to_hresult() {
+                show_error_box(
+                    "File Locksmith — Launch Failed",
+                    &format!(
+                        "Failed to start {}:\n{}\n\n\
+                         Check Windows Security / Protection history or run .\\locksmith.exe status.",
+                        gui_exe.display(),
+                        err
+                    ),
+                );
+            }
         }
 
         Ok(())
@@ -354,7 +384,7 @@ impl IExplorerCommand_Impl for FileLocksmithCommand_Impl {
     }
 }
 
-fn launch_elevated_gui(gui_exe: &Path, paths_file: &Path) -> bool {
+fn launch_elevated_gui(gui_exe: &Path, paths_file: &Path) -> WinResult<()> {
     let verb = to_wide_null("runas");
     let file = to_wide_null(gui_exe.as_os_str());
     let params = to_wide_null(format!("--paths-file \"{}\"", paths_file.to_string_lossy()));
@@ -362,7 +392,7 @@ fn launch_elevated_gui(gui_exe: &Path, paths_file: &Path) -> bool {
 
     let mut sei = SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
-        fMask: SEE_MASK_NOASYNC,
+        fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
         lpVerb: PCWSTR(verb.as_ptr()),
         lpFile: PCWSTR(file.as_ptr()),
         lpParameters: PCWSTR(params.as_ptr()),
@@ -373,7 +403,20 @@ fn launch_elevated_gui(gui_exe: &Path, paths_file: &Path) -> bool {
         ..Default::default()
     };
 
-    unsafe { ShellExecuteExW(&mut sei).is_ok() }
+    unsafe { ShellExecuteExW(&mut sei) }
+}
+
+fn show_error_box(title: &str, body: &str) {
+    let wide_title = to_wide_null(title);
+    let wide_body = to_wide_null(body);
+    unsafe {
+        let _ = MessageBoxW(
+            None,
+            PCWSTR(wide_body.as_ptr()),
+            PCWSTR(wide_title.as_ptr()),
+            MB_OK | MB_ICONERROR | MB_SETFOREGROUND,
+        );
+    }
 }
 
 fn shell_item_to_path(item: &IShellItem) -> Option<PathBuf> {
@@ -386,17 +429,39 @@ fn shell_item_to_path(item: &IShellItem) -> Option<PathBuf> {
 }
 
 fn write_temp_paths_file(paths: &[PathBuf]) -> std::io::Result<PathBuf> {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let pid = std::process::id();
-    let file_path = std::env::temp_dir().join(format!("file-locksmith-shell-{pid}-{nanos}.txt"));
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
     let body = paths
         .iter()
         .map(|p| p.to_string_lossy().into_owned())
         .collect::<Vec<_>>()
         .join("\n");
-    std::fs::write(&file_path, body)?;
-    Ok(file_path)
+    let pid = std::process::id();
+    let temp_dir = std::env::temp_dir();
+
+    for _ in 0..32 {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let file_path = temp_dir.join(format!("file-locksmith-shell-{pid}-{nanos}-{seq}.txt"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&file_path)
+        {
+            Ok(mut f) => {
+                f.write_all(body.as_bytes())?;
+                return Ok(file_path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "Failed to allocate unique temporary paths file",
+    ))
 }

@@ -9,11 +9,11 @@ use egui::{
 use locksmith_core::{
     IpcServerGuard, LockSource, LockingProcess, ProcessRisk, ScanOptions, ScanReport,
     extract_process_icon, is_elevated, is_windows_dark_mode, open_file_location, relaunch_elevated,
-    restart_explorer, risk_warning, scan_paths, terminate_process,
+    restart_explorer, risk_warning, scan_paths, terminate_process_checked,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 struct Toast {
@@ -25,9 +25,12 @@ struct Toast {
 #[derive(Clone)]
 struct PendingCriticalConfirm {
     pid: u32,
+    creation_time: Option<u64>,
     name: String,
     warning: String,
 }
+
+type ScanResultMessage = (u64, locksmith_core::Result<ScanReport>);
 
 pub struct LocksmithApp {
     palette: FluentPalette,
@@ -39,8 +42,9 @@ pub struct LocksmithApp {
     search_query: String,
 
     scanning: bool,
-    scan_rx: Option<mpsc::Receiver<locksmith_core::Result<ScanReport>>>,
-    report: Option<ScanReport>,
+    scan_generation: u64,
+    scan_rx: Option<mpsc::Receiver<ScanResultMessage>>,
+    report: Option<Arc<ScanReport>>,
     last_error: Option<String>,
 
     ipc_rx: Option<mpsc::Receiver<Vec<PathBuf>>>,
@@ -90,6 +94,7 @@ impl LocksmithApp {
             manual_path_input: String::new(),
             search_query: String::new(),
             scanning: false,
+            scan_generation: 0,
             scan_rx: None,
             report: None,
             last_error: None,
@@ -117,6 +122,8 @@ impl LocksmithApp {
             return;
         }
 
+        self.scan_generation = self.scan_generation.wrapping_add(1);
+        let generation = self.scan_generation;
         let paths = self.target_paths.clone();
         let (tx, rx) = mpsc::channel();
         let repaint_ctx = ctx.clone();
@@ -130,7 +137,7 @@ impl LocksmithApp {
             .name("locksmith-scanner".into())
             .spawn(move || {
                 let result = scan_paths(&paths, &ScanOptions::default());
-                let _ = tx.send(result);
+                let _ = tx.send((generation, result));
                 repaint_ctx.request_repaint();
             })
             .ok();
@@ -145,16 +152,17 @@ impl LocksmithApp {
     }
 
     fn poll_background_events(&mut self, ctx: &egui::Context) {
-        // 1. Poll async scan completion.
+        // 1. Poll async scan completion (ignore stale results from superseded scans).
         if let Some(rx) = &self.scan_rx
-            && let Ok(result) = rx.try_recv()
+            && let Ok((generation, result)) = rx.try_recv()
+            && generation == self.scan_generation
         {
             self.scanning = false;
             self.scan_rx = None;
             match result {
                 Ok(report) => {
                     self.elevated = report.is_elevated;
-                    self.report = Some(report);
+                    self.report = Some(Arc::new(report));
                     self.last_error = None;
                 }
                 Err(err) => {
@@ -249,6 +257,7 @@ impl LocksmithApp {
         if proc.risk == ProcessRisk::Critical {
             self.confirm_critical = Some(PendingCriticalConfirm {
                 pid: proc.pid,
+                creation_time: proc.creation_time,
                 name: proc.name.clone(),
                 warning: risk_warning(proc.risk, &proc.name).unwrap_or_else(|| {
                     "Ending this system process may destabilize Windows.".into()
@@ -257,7 +266,7 @@ impl LocksmithApp {
             return;
         }
 
-        match terminate_process(proc.pid) {
+        match terminate_process_checked(proc.pid, proc.creation_time) {
             Ok(()) => {
                 self.show_toast(format!("Ended {} (PID {})", proc.name, proc.pid), false);
                 self.start_scan(ctx);
@@ -272,11 +281,11 @@ impl LocksmithApp {
         let Some(report) = &self.report else {
             return;
         };
-        let targets: Vec<(u32, String)> = report
+        let targets: Vec<(u32, Option<u64>)> = report
             .processes
             .iter()
             .filter(|p| p.risk == ProcessRisk::Normal)
-            .map(|p| (p.pid, p.name.clone()))
+            .map(|p| (p.pid, p.creation_time))
             .collect();
 
         if targets.is_empty() {
@@ -286,8 +295,8 @@ impl LocksmithApp {
 
         let mut ended = 0usize;
         let mut failed = 0usize;
-        for (pid, _) in targets {
-            match terminate_process(pid) {
+        for (pid, creation_time) in targets {
+            match terminate_process_checked(pid, creation_time) {
                 Ok(()) => ended += 1,
                 Err(_) => failed += 1,
             }
@@ -823,7 +832,7 @@ impl LocksmithApp {
                         .fill(self.palette.danger_bg);
                         if ui.add(force_btn).clicked() {
                             self.confirm_critical = None;
-                            match terminate_process(pending.pid) {
+                            match terminate_process_checked(pending.pid, pending.creation_time) {
                                 Ok(()) => {
                                     self.show_toast(
                                         format!("Ended {} (PID {})", pending.name, pending.pid),
@@ -1039,6 +1048,7 @@ mod tests {
             locked_files: vec![r"D:\Repo\target\app.dll".into()],
             sources: vec![LockSource::Handle],
             risk: ProcessRisk::Normal,
+            creation_time: None,
         };
 
         assert!(matches_filter(&proc, ""));

@@ -103,8 +103,18 @@ fn detects_open_file_lock_and_releases_after_terminate() {
         "Expected Handle lock source (not only Restart Manager), got {:?}",
         found.sources
     );
+    let creation_time = found
+        .creation_time
+        .expect("Windows scan must populate process creation_time");
 
-    terminate_process(child_pid).expect("terminate_process should kill child");
+    // Verify PID-reuse guard refuses termination when creation_time does not match.
+    assert!(
+        locksmith_core::terminate_process_checked(child_pid, Some(creation_time ^ 1)).is_err(),
+        "terminate_process_checked must refuse to kill when creation_time mismatches"
+    );
+
+    locksmith_core::terminate_process_checked(child_pid, Some(creation_time))
+        .expect("terminate_process_checked should kill child when creation_time matches");
     let _ = child.wait();
 
     let after = scan_paths(std::slice::from_ref(&locked_file), &ScanOptions::default())

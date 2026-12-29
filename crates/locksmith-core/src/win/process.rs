@@ -6,7 +6,7 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr;
-use windows_sys::Win32::Foundation::{HANDLE, LUID, LocalFree, WAIT_OBJECT_0};
+use windows_sys::Win32::Foundation::{FILETIME, HANDLE, LUID, LocalFree, WAIT_OBJECT_0};
 use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows_sys::Win32::Security::{
     AdjustTokenPrivileges, GetTokenInformation, LUID_AND_ATTRIBUTES, LookupAccountSidW,
@@ -15,11 +15,55 @@ use windows_sys::Win32::Security::{
     TokenElevation, TokenUser,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
+    GetCurrentProcess, GetProcessTimes, OpenProcess, OpenProcessToken,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess,
+    WaitForSingleObject,
 };
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+fn system_root_file(relative: &str) -> PathBuf {
+    let windir = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+    PathBuf::from(windir).join(relative)
+}
+
+fn filetime_to_u64(ft: FILETIME) -> u64 {
+    ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
+}
+
+fn query_handle_creation_time(proc_handle: HANDLE) -> Option<u64> {
+    let mut created = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let mut exited = created;
+    let mut kernel = created;
+    let mut user = created;
+    let ok = unsafe {
+        GetProcessTimes(
+            proc_handle,
+            &mut created,
+            &mut exited,
+            &mut kernel,
+            &mut user,
+        )
+    };
+    if ok != 0 {
+        Some(filetime_to_u64(created))
+    } else {
+        None
+    }
+}
+
+/// Returns the 64-bit Windows creation timestamp (`FILETIME`) for `pid`, if accessible.
+pub fn process_creation_time(pid: u32) -> Option<u64> {
+    if pid == 0 || pid == 4 {
+        return None;
+    }
+    let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    let handle = OwnedHandle::from_raw(raw)?;
+    query_handle_creation_time(handle.raw())
+}
 
 /// Attempts to enable `SeDebugPrivilege` on the current process token (best-effort; succeeds when elevated).
 pub fn enable_debug_privilege() {
@@ -124,13 +168,15 @@ pub fn pid_to_owner(pid: u32) -> ProcessOwner {
         return owner;
     }
 
-    let mut buf = vec![0u8; needed as usize];
+    // Use 8-byte aligned storage for TOKEN_USER.
+    let mut buf = vec![0u64; (needed as usize).div_ceil(std::mem::size_of::<u64>())];
+    let buf_bytes = (buf.len() * std::mem::size_of::<u64>()) as u32;
     let ok = unsafe {
         GetTokenInformation(
             token.raw(),
             TokenUser,
             buf.as_mut_ptr().cast(),
-            needed,
+            buf_bytes,
             &mut needed,
         )
     };
@@ -201,13 +247,29 @@ pub fn pid_to_owner(pid: u32) -> ProcessOwner {
     owner
 }
 
-/// Terminates the process identified by `pid` and waits up to 2.5 seconds for exit.
-pub fn terminate_process(pid: u32) -> Result<()> {
-    let raw = unsafe { OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, 0, pid) };
+/// Terminates the process identified by `pid`, optionally verifying its Windows creation timestamp
+/// to avoid terminating an unrelated process if Windows reused the PID after the last scan.
+pub fn terminate_process_checked(pid: u32, expected_creation_time: Option<u64>) -> Result<()> {
+    let desired_access = if expected_creation_time.is_some() {
+        PROCESS_TERMINATE | PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION
+    } else {
+        PROCESS_TERMINATE | PROCESS_SYNCHRONIZE
+    };
+    let raw = unsafe { OpenProcess(desired_access, 0, pid) };
     let handle = OwnedHandle::from_raw(raw).ok_or_else(|| LocksmithError::OpenProcessFailed {
         pid,
         message: last_os_error_message(),
     })?;
+
+    if let Some(expected) = expected_creation_time
+        && let Some(actual) = query_handle_creation_time(handle.raw())
+        && actual != expected
+    {
+        return Err(LocksmithError::TerminateFailed {
+            pid,
+            message: "Process already exited and its PID was reused by a different process. Click Reload to refresh.".into(),
+        });
+    }
 
     let ok = unsafe { TerminateProcess(handle.raw(), 1) };
     if ok == 0 {
@@ -228,7 +290,8 @@ pub fn terminate_process(pid: u32) -> Result<()> {
     Ok(())
 }
 
-/// Terminates all running `explorer.exe` instances and relaunches the Windows shell cleanly.
+/// Terminates all running `explorer.exe` instances and lets Winlogon (`AutoRestartShell`)
+/// relaunch the shell at its proper Medium integrity level before falling back to spawning it.
 pub fn restart_explorer() -> Result<()> {
     let processes = super::modules::enumerate_processes()?;
     let explorer_pids: Vec<u32> = processes
@@ -237,23 +300,32 @@ pub fn restart_explorer() -> Result<()> {
         .map(|p| p.pid)
         .collect();
 
-    for pid in explorer_pids {
-        let _ = terminate_process(pid);
+    for pid in &explorer_pids {
+        let _ = terminate_process_checked(*pid, None);
     }
 
-    std::thread::sleep(std::time::Duration::from_millis(300));
+    // Give Winlogon up to ~1.8s to automatically restart explorer.exe at normal Medium IL
+    // (avoids spawning an elevated shell or an extra blank Explorer window when GUI runs as Admin).
+    for _ in 0..12 {
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        if let Ok(current) = super::modules::enumerate_processes()
+            && current.iter().any(|p| {
+                p.name.eq_ignore_ascii_case("explorer.exe") && !explorer_pids.contains(&p.pid)
+            })
+        {
+            return Ok(());
+        }
+    }
 
-    let windir = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
-    let explorer_exe = PathBuf::from(windir).join("explorer.exe");
-
-    Command::new(explorer_exe).spawn()?;
+    // Fallback when AutoRestartShell is disabled: launch %SystemRoot%\explorer.exe explicitly.
+    Command::new(system_root_file("explorer.exe")).spawn()?;
     Ok(())
 }
 
-/// Launches Windows Explorer highlighting the specified file path.
+/// Launches Windows Explorer (`%SystemRoot%\explorer.exe`) highlighting the specified file path.
 pub fn open_file_location(path: &Path) -> Result<()> {
     let clean = path.to_string_lossy().replace('"', "");
-    Command::new("explorer.exe")
+    Command::new(system_root_file("explorer.exe"))
         .raw_arg(format!("/select,\"{clean}\""))
         .spawn()?;
     Ok(())

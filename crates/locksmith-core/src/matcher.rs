@@ -103,9 +103,16 @@ pub struct TargetEntry {
     pub is_dir: bool,
 }
 
+#[derive(Debug, Clone)]
+struct CompiledTarget {
+    entry: TargetEntry,
+    display_dir_prefix: Option<String>,
+    kernel_dir_prefix: Option<String>,
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct PathMatcher {
-    targets: Vec<TargetEntry>,
+    targets: Vec<CompiledTarget>,
 }
 
 impl PathMatcher {
@@ -118,14 +125,23 @@ impl PathMatcher {
                     .kernel_path
                     .map(|k| normalize_kernel_path(&k))
                     .filter(|k| !k.is_empty());
-                e
+
+                let display_dir_prefix =
+                    e.is_dir.then(|| ensure_trailing_backslash(&e.display_path));
+                let kernel_dir_prefix = if e.is_dir {
+                    e.kernel_path.as_deref().map(ensure_trailing_backslash)
+                } else {
+                    None
+                };
+
+                CompiledTarget {
+                    entry: e,
+                    display_dir_prefix,
+                    kernel_dir_prefix,
+                }
             })
             .collect();
         Self { targets }
-    }
-
-    pub fn targets(&self) -> &[TargetEntry] {
-        &self.targets
     }
 
     pub fn is_empty(&self) -> bool {
@@ -140,7 +156,8 @@ impl PathMatcher {
             return None;
         }
 
-        for target in &self.targets {
+        for compiled in &self.targets {
+            let target = &compiled.entry;
             let Some(target_kernel) = target.kernel_path.as_deref() else {
                 continue;
             };
@@ -149,16 +166,10 @@ impl PathMatcher {
                 return Some(target.display_path.clone());
             }
 
-            if target.is_dir {
-                let prefix_with_sep = if target_kernel.ends_with('\\') {
-                    target_kernel.to_string()
-                } else {
-                    format!("{target_kernel}\\")
-                };
-
-                if let Some(rel) = strip_prefix_case_insensitive(&normalized, &prefix_with_sep) {
-                    return Some(join_display_path(&target.display_path, rel));
-                }
+            if let Some(prefix_with_sep) = compiled.kernel_dir_prefix.as_deref()
+                && let Some(rel) = strip_prefix_case_insensitive(&normalized, prefix_with_sep)
+            {
+                return Some(join_display_path(&target.display_path, rel));
             }
         }
 
@@ -172,25 +183,28 @@ impl PathMatcher {
             return None;
         }
 
-        for target in &self.targets {
+        for compiled in &self.targets {
+            let target = &compiled.entry;
             if eq_ignore_case(&normalized, &target.display_path) {
                 return Some(target.display_path.clone());
             }
 
-            if target.is_dir {
-                let prefix_with_sep = if target.display_path.ends_with('\\') {
-                    target.display_path.clone()
-                } else {
-                    format!("{}\\", target.display_path)
-                };
-
-                if let Some(rel) = strip_prefix_case_insensitive(&normalized, &prefix_with_sep) {
-                    return Some(join_display_path(&target.display_path, rel));
-                }
+            if let Some(prefix_with_sep) = compiled.display_dir_prefix.as_deref()
+                && let Some(rel) = strip_prefix_case_insensitive(&normalized, prefix_with_sep)
+            {
+                return Some(join_display_path(&target.display_path, rel));
             }
         }
 
         None
+    }
+}
+
+fn ensure_trailing_backslash(path: &str) -> String {
+    if path.ends_with('\\') {
+        path.to_string()
+    } else {
+        format!("{path}\\")
     }
 }
 

@@ -77,6 +77,9 @@ pub struct LockingProcess {
     pub locked_files: Vec<String>,
     pub sources: Vec<LockSource>,
     pub risk: ProcessRisk,
+    /// Process creation timestamp (Windows 64-bit FILETIME) used to guard against PID reuse.
+    #[serde(default)]
+    pub creation_time: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -116,6 +119,71 @@ pub struct RgbaIcon {
     pub rgba: Vec<u8>,
 }
 
+/// Summary of installation file presence inside the deployment directory.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InstallHealth {
+    pub install_dir: String,
+    /// Missing core GUI files (e.g. `file-locksmith.exe`).
+    pub missing_gui_files: Vec<String>,
+    /// Missing Windows 11 modern context menu files (`locksmith_shell_ext.dll`, manifest/msix, `Assets\*`).
+    pub missing_win11_files: Vec<String>,
+}
+
+impl InstallHealth {
+    pub fn is_gui_complete(&self) -> bool {
+        self.missing_gui_files.is_empty()
+    }
+
+    pub fn is_win11_complete(&self) -> bool {
+        self.missing_gui_files.is_empty() && self.missing_win11_files.is_empty()
+    }
+
+    pub fn all_missing(&self) -> Vec<&str> {
+        self.missing_gui_files
+            .iter()
+            .chain(self.missing_win11_files.iter())
+            .map(String::as_str)
+            .collect()
+    }
+}
+
+/// Verifies whether required runtime and Windows 11 shell extension files exist in `install_dir`.
+pub fn check_install_files(install_dir: &Path) -> InstallHealth {
+    let mut missing_gui_files = Vec::new();
+    let mut missing_win11_files = Vec::new();
+
+    if !install_dir.join("file-locksmith.exe").is_file() {
+        missing_gui_files.push("file-locksmith.exe".to_string());
+    }
+
+    for rel in [
+        "locksmith_shell_ext.dll",
+        "Assets/StoreLogo.png",
+        "Assets/Square44x44Logo.png",
+        "Assets/Square150x150Logo.png",
+        "Assets/app.ico",
+    ] {
+        let candidate = rel
+            .split('/')
+            .fold(install_dir.to_path_buf(), |p, part| p.join(part));
+        if !candidate.is_file() {
+            missing_win11_files.push(rel.replace('/', "\\"));
+        }
+    }
+
+    let has_manifest = install_dir.join("AppxManifest.xml").is_file();
+    let has_msix = install_dir.join("FileLocksmithContextMenu.msix").is_file();
+    if !has_manifest && !has_msix {
+        missing_win11_files.push("AppxManifest.xml / FileLocksmithContextMenu.msix".to_string());
+    }
+
+    InstallHealth {
+        install_dir: matcher::normalize_windows_path(&install_dir.to_string_lossy()),
+        missing_gui_files,
+        missing_win11_files,
+    }
+}
+
 /// Result of attempting to acquire the single-instance GUI role.
 pub enum IpcStartup {
     /// This process is the primary GUI instance; receive paths pushed by secondary Explorer invocations.
@@ -142,7 +210,13 @@ pub fn scan_paths(paths: &[PathBuf], options: &ScanOptions) -> Result<ScanReport
 
 /// Terminates a process by PID and waits briefly for it to exit.
 pub fn terminate_process(pid: u32) -> Result<()> {
-    platform::terminate_process(pid)
+    platform::terminate_process_checked(pid, None)
+}
+
+/// Terminates a process by PID after optionally verifying its Windows creation timestamp
+/// to prevent killing an unrelated process if Windows reused the PID.
+pub fn terminate_process_checked(pid: u32, expected_creation_time: Option<u64>) -> Result<()> {
+    platform::terminate_process_checked(pid, expected_creation_time)
 }
 
 /// Terminates Windows Explorer (`explorer.exe`) and relaunches it cleanly.
@@ -234,11 +308,88 @@ pub fn init_single_instance_ipc(
     platform::init_single_instance_ipc(initial_paths, pipe_override)
 }
 
-/// Reads newline-separated target paths from a temporary response file created by `relaunch_elevated`,
-/// and immediately deletes the temp file.
+/// Encodes a PowerShell script as UTF-16LE Base64 for safe use with `-EncodedCommand`.
+pub fn encode_powershell_command(script: &str) -> String {
+    let mut bytes = Vec::with_capacity(script.len() * 2);
+    for unit in script.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    base64_encode(&bytes)
+}
+
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let (chunks, remainder) = input.as_chunks::<3>();
+
+    for chunk in chunks {
+        let n = ((chunk[0] as u32) << 16) | ((chunk[1] as u32) << 8) | (chunk[2] as u32);
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 6) & 0x3F) as usize] as char);
+        out.push(TABLE[(n & 0x3F) as usize] as char);
+    }
+
+    match remainder {
+        [a] => {
+            let n = (*a as u32) << 16;
+            out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+            out.push('=');
+            out.push('=');
+        }
+        [a, b] => {
+            let n = ((*a as u32) << 16) | ((*b as u32) << 8);
+            out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+            out.push(TABLE[((n >> 6) & 0x3F) as usize] as char);
+            out.push('=');
+        }
+        _ => {}
+    }
+
+    out
+}
+
+/// Checks whether `path` is a regular (non-symlink) File Locksmith response file directly inside `%TEMP%`.
+fn is_safe_temp_paths_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.file_type().is_file() {
+        return false;
+    }
+
+    let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower_name = file_name.to_ascii_lowercase();
+    if !lower_name.starts_with("file-locksmith-") || !lower_name.ends_with(".txt") {
+        return false;
+    }
+
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    let Ok(canon_parent) = std::fs::canonicalize(parent) else {
+        return false;
+    };
+    let Ok(canon_temp) = std::fs::canonicalize(std::env::temp_dir()) else {
+        return false;
+    };
+
+    canon_parent == canon_temp
+}
+
+/// Reads newline-separated target paths from a temporary response file created by `relaunch_elevated`
+/// or `locksmith_shell_ext.dll`, and deletes the file ONLY when it is verified to be a regular
+/// `file-locksmith-*.txt` file directly inside `%TEMP%`.
 pub fn read_and_remove_paths_file(path: &Path) -> Result<Vec<PathBuf>> {
+    let is_safe = is_safe_temp_paths_file(path);
     let content = std::fs::read_to_string(path)?;
-    let _ = std::fs::remove_file(path);
+    if is_safe {
+        let _ = std::fs::remove_file(path);
+    }
     let paths = content
         .lines()
         .map(str::trim)
@@ -248,19 +399,128 @@ pub fn read_and_remove_paths_file(path: &Path) -> Result<Vec<PathBuf>> {
     Ok(paths)
 }
 
-/// Writes newline-separated target paths to a unique temporary file and returns its path.
+/// Atomically writes newline-separated target paths to a unique temporary file (`create_new`)
+/// inside `%TEMP%` and returns its path.
 pub fn write_temp_paths_file(paths: &[PathBuf]) -> Result<PathBuf> {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let pid = std::process::id();
-    let file_path = std::env::temp_dir().join(format!("file-locksmith-paths-{pid}-{nanos}.txt"));
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
     let body = paths
         .iter()
         .map(|p| p.to_string_lossy().into_owned())
         .collect::<Vec<_>>()
         .join("\n");
-    std::fs::write(&file_path, body)?;
-    Ok(file_path)
+    let pid = std::process::id();
+    let temp_dir = std::env::temp_dir();
+
+    for _ in 0..32 {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let file_path = temp_dir.join(format!("file-locksmith-paths-{pid}-{nanos}-{seq}.txt"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&file_path)
+        {
+            Ok(mut f) => {
+                f.write_all(body.as_bytes())?;
+                return Ok(file_path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(LocksmithError::Io(e)),
+        }
+    }
+
+    Err(LocksmithError::WinApi(
+        "Failed to allocate a unique temporary paths file".into(),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encodes_powershell_command_as_utf16le_base64() {
+        // "abc" in UTF-16LE is [0x61, 0x00, 0x62, 0x00, 0x63, 0x00] -> "YQBiAGMA"
+        assert_eq!(encode_powershell_command("abc"), "YQBiAGMA");
+        // "Write-Host '$test'" verifies special chars survive cleanly with valid Base64 alphabet
+        let encoded = encode_powershell_command("Write-Host '$test'");
+        assert!(!encoded.is_empty());
+        assert!(encoded.len().is_multiple_of(4));
+        assert!(
+            encoded
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'=')
+        );
+    }
+
+    #[test]
+    fn read_and_remove_paths_file_only_deletes_owned_temp_files() {
+        let temp_file =
+            write_temp_paths_file(&[PathBuf::from("C:\\Demo\\a.txt")]).expect("write temp file");
+        assert!(temp_file.exists());
+        let loaded = read_and_remove_paths_file(&temp_file).expect("read temp file");
+        assert_eq!(loaded, vec![PathBuf::from("C:\\Demo\\a.txt")]);
+        assert!(
+            !temp_file.exists(),
+            "owned temp file should be deleted after reading"
+        );
+
+        // An unprefixed file in %TEMP% must NOT be deleted even if passed to --paths-file.
+        let unowned =
+            std::env::temp_dir().join(format!("unrelated-user-file-{}.txt", std::process::id()));
+        std::fs::write(&unowned, "C:\\Demo\\b.txt\n").expect("write unowned");
+        let loaded_unowned = read_and_remove_paths_file(&unowned).expect("read unowned");
+        assert_eq!(loaded_unowned, vec![PathBuf::from("C:\\Demo\\b.txt")]);
+        assert!(
+            unowned.exists(),
+            "unrelated file must NOT be deleted by --paths-file"
+        );
+        let _ = std::fs::remove_file(&unowned);
+    }
+
+    #[test]
+    fn check_install_files_reports_missing_and_complete_layouts() {
+        let base =
+            std::env::temp_dir().join(format!("file-locksmith-health-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("Assets")).expect("create test dir");
+
+        let empty = check_install_files(&base);
+        assert!(!empty.is_gui_complete());
+        assert!(!empty.is_win11_complete());
+        assert!(
+            empty
+                .missing_gui_files
+                .contains(&"file-locksmith.exe".to_string())
+        );
+
+        for rel in [
+            "file-locksmith.exe",
+            "locksmith_shell_ext.dll",
+            "AppxManifest.xml",
+            "Assets/StoreLogo.png",
+            "Assets/Square44x44Logo.png",
+            "Assets/Square150x150Logo.png",
+            "Assets/app.ico",
+        ] {
+            let p = rel
+                .split('/')
+                .fold(base.clone(), |acc, part| acc.join(part));
+            std::fs::write(p, b"ok").expect("write stub");
+        }
+
+        let complete = check_install_files(&base);
+        assert!(complete.is_gui_complete());
+        assert!(complete.is_win11_complete());
+        assert!(complete.all_missing().is_empty());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

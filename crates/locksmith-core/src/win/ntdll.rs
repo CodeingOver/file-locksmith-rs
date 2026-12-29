@@ -220,20 +220,21 @@ pub fn ntdll() -> Result<&'static NtdllApi> {
     res.as_ref().map_err(|e| LocksmithError::WinApi(e.clone()))
 }
 
-/// Calls `NtQuerySystemInformation` with exponentially growing buffers on `STATUS_INFO_LENGTH_MISMATCH`.
-pub fn nt_query_system_information_loop(info_class: u32, initial_size: usize) -> Result<Vec<u8>> {
+/// Calls `NtQuerySystemInformation` with exponentially growing 8-byte-aligned buffers on `STATUS_INFO_LENGTH_MISMATCH`.
+pub fn nt_query_system_information_loop(info_class: u32, initial_size: usize) -> Result<Vec<u64>> {
     const MAX_BUFFER_SIZE: usize = 256 * 1024 * 1024;
     let api = ntdll()?;
     let mut size = initial_size.max(64 * 1024);
-    let mut buf = vec![0u8; size];
+    let mut buf = vec![0u64; size.div_ceil(std::mem::size_of::<u64>())];
 
     while size <= MAX_BUFFER_SIZE {
         let mut return_length: u32 = 0;
+        let byte_len = buf.len() * std::mem::size_of::<u64>();
         let status = unsafe {
             (api.nt_query_system_information)(
                 info_class,
                 buf.as_mut_ptr().cast(),
-                buf.len() as u32,
+                byte_len as u32,
                 &mut return_length,
             )
         };
@@ -246,7 +247,7 @@ pub fn nt_query_system_information_loop(info_class: u32, initial_size: usize) ->
             if size > MAX_BUFFER_SIZE {
                 break;
             }
-            buf.resize(size, 0);
+            buf.resize(size.div_ceil(std::mem::size_of::<u64>()), 0);
             continue;
         }
 
@@ -297,14 +298,15 @@ pub fn file_handle_to_kernel_name_sync(handle: HANDLE) -> Option<String> {
     }
 
     let api = ntdll().ok()?;
-    let mut buf = vec![0u8; 64 * 1024];
+    let mut buf = vec![0u64; (64 * 1024) / std::mem::size_of::<u64>()];
+    let byte_len = (buf.len() * std::mem::size_of::<u64>()) as u32;
     let mut return_length: u32 = 0;
     let status = unsafe {
         (api.nt_query_object)(
             handle,
             OBJECT_NAME_INFORMATION_CLASS,
             buf.as_mut_ptr().cast(),
-            buf.len() as u32,
+            byte_len,
             &mut return_length,
         )
     };

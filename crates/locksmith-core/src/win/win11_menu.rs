@@ -16,7 +16,6 @@ use windows_sys::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, 
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
 pub const WIN11_PACKAGE_NAME: &str = "CodeingOver.FileLocksmithRs.ContextMenu";
-pub const WIN11_DLL_NAME: &str = "locksmith_shell_ext.dll";
 pub const WIN11_MANIFEST_NAME: &str = "AppxManifest.xml";
 pub const WIN11_MSIX_NAME: &str = "FileLocksmithContextMenu.msix";
 pub const WIN11_CERT_NAME: &str = "FileLocksmithContextMenu.cer";
@@ -106,10 +105,12 @@ pub fn install_win11_context_menu(install_dir: &Path) -> Result<Win11InstallMeth
     let clean_dir = crate::matcher::normalize_windows_path(&abs_dir.to_string_lossy());
     let dir_path = Path::new(&clean_dir);
 
-    let dll_path = dir_path.join(WIN11_DLL_NAME);
-    if !dll_path.exists() {
+    let health = crate::check_install_files(dir_path);
+    let missing = health.all_missing();
+    if !missing.is_empty() {
         return Err(LocksmithError::WinApi(format!(
-            "Missing {WIN11_DLL_NAME} in {clean_dir}. Keep file-locksmith.exe, locksmith.exe, {WIN11_DLL_NAME}, Assets\\, and AppxManifest.xml/.msix in the same folder."
+            "Missing required file(s) in {clean_dir}: {}. Re-extract the full release package or check Windows Security Quarantine.",
+            missing.join(", ")
         )));
     }
 
@@ -175,6 +176,15 @@ pub fn uninstall_win11_context_menu() -> Result<()> {
     run_powershell(&script)
 }
 
+fn powershell_exe_path() -> std::path::PathBuf {
+    let windir = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+    std::path::PathBuf::from(windir)
+        .join("System32")
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe")
+}
+
 fn is_cert_trusted(cert_path: &Path) -> bool {
     let script = format!(
         "$c = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2('{}'); \
@@ -183,14 +193,15 @@ fn is_cert_trusted(cert_path: &Path) -> bool {
          if ($tp -and $rt) {{ exit 0 }} else {{ exit 1 }}",
         ps_escape(&cert_path.to_string_lossy())
     );
-    Command::new("powershell.exe")
+    let encoded = crate::encode_powershell_command(&script);
+    Command::new(powershell_exe_path())
         .args([
             "-NoProfile",
             "-NonInteractive",
             "-ExecutionPolicy",
             "Bypass",
-            "-Command",
-            &script,
+            "-EncodedCommand",
+            &encoded,
         ])
         .status()
         .is_ok_and(|s| s.success())
@@ -209,11 +220,13 @@ fn import_trusted_certificate(cert_path: &Path) -> Result<()> {
     }
 
     // Prompt UAC once to trust the public signing certificate in LocalMachine stores.
+    // Using -EncodedCommand eliminates any command-line quoting or `$`/backtick injection.
+    let encoded = crate::encode_powershell_command(&script);
     let verb = to_wide_null("runas");
-    let file = to_wide_null("powershell.exe");
+    let ps_exe = powershell_exe_path();
+    let file = to_wide_null(ps_exe.as_os_str());
     let args = to_wide_null(format!(
-        "-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"{}\"",
-        script.replace('"', "\\\"")
+        "-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand {encoded}"
     ));
 
     let mut sei: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
@@ -251,14 +264,15 @@ fn import_trusted_certificate(cert_path: &Path) -> Result<()> {
 }
 
 fn run_powershell(script: &str) -> Result<()> {
-    let output = Command::new("powershell.exe")
+    let encoded = crate::encode_powershell_command(script);
+    let output = Command::new(powershell_exe_path())
         .args([
             "-NoProfile",
             "-NonInteractive",
             "-ExecutionPolicy",
             "Bypass",
-            "-Command",
-            script,
+            "-EncodedCommand",
+            &encoded,
         ])
         .output()?;
 

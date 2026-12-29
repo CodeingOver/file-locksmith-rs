@@ -1,9 +1,10 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use locksmith_core::{
-    LockSource, LockingProcess, ProcessRisk, ScanOptions, Win11InstallMethod, install_context_menu,
-    install_win11_context_menu, is_context_menu_installed, is_developer_mode_enabled, is_elevated,
-    is_win11_context_menu_installed, is_windows_11, restart_explorer, risk_warning, scan_paths,
-    terminate_process, uninstall_context_menu, uninstall_win11_context_menu,
+    LockSource, LockingProcess, ProcessRisk, ScanOptions, Win11InstallMethod, check_install_files,
+    install_context_menu, install_win11_context_menu, is_context_menu_installed,
+    is_developer_mode_enabled, is_elevated, is_win11_context_menu_installed, is_windows_11,
+    restart_explorer, risk_warning, scan_paths, terminate_process_checked, uninstall_context_menu,
+    uninstall_win11_context_menu,
 };
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -102,7 +103,7 @@ enum Commands {
         restart_explorer: bool,
     },
 
-    /// Show current privilege level and Explorer context menu registration status
+    /// Show current privilege level, file integrity, and Explorer context menu registration status
     Status {
         /// Output machine-readable JSON
         #[arg(long)]
@@ -209,7 +210,7 @@ fn run(cli: Cli) -> ExitCode {
                             had_error = true;
                         }
                     }
-                    _ => match terminate_process(proc.pid) {
+                    _ => match terminate_process_checked(proc.pid, proc.creation_time) {
                         Ok(()) => println!("Ended {} (PID {})", proc.name, proc.pid),
                         Err(e) => {
                             eprintln!("Failed to end {} (PID {}): {e}", proc.name, proc.pid);
@@ -252,6 +253,7 @@ fn run(cli: Cli) -> ExitCode {
             gui_path,
             restart_explorer: should_restart,
         } => {
+            let explicit_gui = gui_path.is_some();
             let target_gui = match gui_path.or_else(default_gui_exe_path) {
                 Some(p) => p,
                 None => {
@@ -266,13 +268,34 @@ fn run(cli: Cli) -> ExitCode {
                 .parent()
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("."));
-            let has_win11_dll = install_dir.join("locksmith_shell_ext.dll").exists();
+            let health = check_install_files(&install_dir);
+
+            if !target_gui.is_file() {
+                eprintln!(
+                    "Error: Missing {} (check Windows Security Quarantine, run .\\update.ps1, or re-extract the full release zip).",
+                    target_gui.display()
+                );
+                return ExitCode::from(1);
+            }
 
             let effective_mode = match mode {
                 InstallMode::Auto => {
-                    if is_windows_11() && has_win11_dll {
+                    if is_windows_11() && health.is_win11_complete() {
                         InstallMode::Win11
                     } else {
+                        if is_windows_11()
+                            && !explicit_gui
+                            && !health.missing_win11_files.is_empty()
+                        {
+                            eprintln!(
+                                "Warning: Missing Windows 11 shell extension file(s) in {}: {}",
+                                health.install_dir,
+                                health.missing_win11_files.join(", ")
+                            );
+                            eprintln!(
+                                "         Falling back to classic HKCU menu (Show more options). Keep all release files together for the Windows 11 top-level menu."
+                            );
+                        }
                         InstallMode::Classic
                     }
                 }
@@ -280,49 +303,37 @@ fn run(cli: Cli) -> ExitCode {
             };
 
             match effective_mode {
-                InstallMode::Win11 => {
-                    match install_win11_context_menu(&install_dir) {
-                        Ok(method) => {
-                            // Remove legacy HKCU classic menu to avoid duplicate entries under Show more options.
-                            let _ = uninstall_context_menu();
-                            let method_desc = match method {
-                                Win11InstallMethod::DeveloperModeManifest => {
-                                    "Developer Mode loose manifest (AppxManifest.xml)"
-                                }
-                                Win11InstallMethod::SignedSparseMsix => {
-                                    "Signed Sparse MSIX package"
-                                }
-                            };
-                            println!(
-                                "Installed Windows 11 top-level menu \"Unlock with File Locksmith\" via {method_desc}."
-                            );
-                        }
-                        Err(e) => {
-                            eprintln!("Error installing Windows 11 modern menu: {e}");
-                            return ExitCode::from(1);
-                        }
+                InstallMode::Win11 => match install_win11_context_menu(&install_dir) {
+                    Ok(method) => {
+                        // Remove legacy HKCU classic menu to avoid duplicate entries under Show more options.
+                        let _ = uninstall_context_menu();
+                        let method_desc = match method {
+                            Win11InstallMethod::DeveloperModeManifest => {
+                                "Developer Mode loose manifest (AppxManifest.xml)"
+                            }
+                            Win11InstallMethod::SignedSparseMsix => "Signed Sparse MSIX package",
+                        };
+                        println!(
+                            "Installed Windows 11 top-level menu \"Unlock with File Locksmith\" via {method_desc}."
+                        );
                     }
-                }
-                InstallMode::Classic => {
-                    if !target_gui.exists() {
-                        eprintln!(
-                            "Warning: {} does not exist yet, registering path anyway.",
+                    Err(e) => {
+                        eprintln!("Error installing Windows 11 modern menu: {e}");
+                        return ExitCode::from(1);
+                    }
+                },
+                InstallMode::Classic => match install_context_menu(&target_gui) {
+                    Ok(()) => {
+                        println!(
+                            "Installed classic HKCU menu \"Unlock with File Locksmith\" -> {}",
                             target_gui.display()
                         );
                     }
-                    match install_context_menu(&target_gui) {
-                        Ok(()) => {
-                            println!(
-                                "Installed classic HKCU menu \"Unlock with File Locksmith\" -> {}",
-                                target_gui.display()
-                            );
-                        }
-                        Err(e) => {
-                            eprintln!("Error: {e}");
-                            return ExitCode::from(1);
-                        }
+                    Err(e) => {
+                        eprintln!("Error: {e}");
+                        return ExitCode::from(1);
                     }
-                }
+                },
                 InstallMode::Both => {
                     if let Err(e) = install_win11_context_menu(&install_dir) {
                         eprintln!("Error installing Windows 11 modern menu: {e}");
@@ -391,6 +402,21 @@ fn run(cli: Cli) -> ExitCode {
             let dev_mode = is_developer_mode_enabled();
             let win11_installed = is_win11_context_menu_installed();
             let classic_installed = is_context_menu_installed();
+            let install_dir = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(PathBuf::from))
+                .unwrap_or_else(|| PathBuf::from("."));
+            let health = check_install_files(&install_dir);
+            let missing_files: Vec<&str> = if win11 {
+                health.all_missing()
+            } else {
+                health
+                    .missing_gui_files
+                    .iter()
+                    .map(String::as_str)
+                    .collect()
+            };
+            let files_ok = missing_files.is_empty();
 
             if json {
                 println!(
@@ -401,6 +427,9 @@ fn run(cli: Cli) -> ExitCode {
                         "developer_mode": dev_mode,
                         "win11_context_menu_installed": win11_installed,
                         "classic_context_menu_installed": classic_installed,
+                        "install_dir": health.install_dir,
+                        "install_files_ok": files_ok,
+                        "missing_files": missing_files,
                     })
                 );
             } else {
@@ -432,6 +461,17 @@ fn run(cli: Cli) -> ExitCode {
                         "Not installed"
                     }
                 );
+                if files_ok {
+                    println!("Install files            : OK ({})", health.install_dir);
+                } else {
+                    println!(
+                        "Install files            : MISSING ({})",
+                        missing_files.join(", ")
+                    );
+                    println!(
+                        "Tip: Check Windows Security -> Protection history or run .\\update.ps1 to restore missing files."
+                    );
+                }
             }
             ExitCode::SUCCESS
         }

@@ -28,6 +28,12 @@ const CRITICAL_PROCESS_NAMES: &[&str] = &[
     "conhost.exe",
     "dllhost.exe",
     "msmpeng.exe",
+    "securityhealthservice.exe",
+    "sgrmbroker.exe",
+    "startmenuexperiencehost.exe",
+    "shellexperiencehost.exe",
+    "vmmem",
+    "vmmemwsl",
 ];
 
 /// Classifies a process by PID and image name to guide UI warnings and CLI safety checks.
@@ -71,6 +77,7 @@ mod tests {
         assert_eq!(classify_process(4, "System"), ProcessRisk::Critical);
         assert_eq!(classify_process(1234, "LSASS.EXE"), ProcessRisk::Critical);
         assert_eq!(classify_process(5678, "csrss.exe"), ProcessRisk::Critical);
+        assert_eq!(classify_process(7777, "vmmemWSL"), ProcessRisk::Critical);
         assert_eq!(
             classify_process(4242, "Explorer.EXE"),
             ProcessRisk::Explorer

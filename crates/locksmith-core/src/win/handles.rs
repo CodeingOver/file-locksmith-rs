@@ -13,7 +13,7 @@ use crate::matcher::PathMatcher;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ptr;
 use std::time::Duration;
-use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
+use windows_sys::Win32::Foundation::{DuplicateHandle, HANDLE};
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
@@ -49,8 +49,9 @@ pub fn scan_open_handles(
     // Drop probe handle once snapshot is captured.
     drop(probe_handle);
 
+    let snapshot_bytes = snapshot.len() * std::mem::size_of::<u64>();
     let header_size = std::mem::size_of::<usize>() * 2;
-    if snapshot.len() < header_size {
+    if snapshot_bytes < header_size {
         return Ok(HandleScanStats {
             pid_files: BTreeMap::new(),
             stalled_handles_skipped: 0,
@@ -61,7 +62,7 @@ pub fn scan_open_handles(
     let info_ptr = snapshot.as_ptr().cast::<SystemHandleInformationEx>();
     let total_handles = unsafe { (*info_ptr).number_of_handles };
     let entry_size = std::mem::size_of::<SystemHandleTableEntryInfoEx>();
-    let max_entries = snapshot.len().saturating_sub(header_size) / entry_size;
+    let max_entries = snapshot_bytes.saturating_sub(header_size) / entry_size;
     let count = total_handles.min(max_entries);
 
     let entries: &[SystemHandleTableEntryInfoEx] = unsafe {
@@ -79,7 +80,8 @@ pub fn scan_open_handles(
 
     let mut proc_handles: HashMap<u32, Option<OwnedHandle>> = HashMap::new();
     let mut pid_files: BTreeMap<u32, BTreeSet<String>> = BTreeMap::new();
-    let mut type_info_buf = vec![0u8; 4096];
+    let mut type_info_buf = vec![0u64; 4096 / std::mem::size_of::<u64>()];
+    let type_info_bytes = (type_info_buf.len() * std::mem::size_of::<u64>()) as u32;
     let mut worker = FileNameQueryWorker::new(api.nt_query_object, stall_timeout);
     let mut stalled_handles_skipped = 0usize;
     let mut inaccessible_processes = 0usize;
@@ -119,6 +121,8 @@ pub fn scan_open_handles(
             }
         };
 
+        // Request minimal zero access rights (sufficient for GetFileType, GetFinalPathNameByHandleW,
+        // and NtQueryObject) rather than DUPLICATE_SAME_ACCESS (write/delete rights).
         let mut dup_raw: HANDLE = ptr::null_mut();
         let dup_ok = unsafe {
             DuplicateHandle(
@@ -128,7 +132,7 @@ pub fn scan_open_handles(
                 &mut dup_raw,
                 0,
                 0,
-                DUPLICATE_SAME_ACCESS,
+                0,
             )
         };
         if dup_ok == 0 {
@@ -146,7 +150,7 @@ pub fn scan_open_handles(
                     dup_handle.raw(),
                     OBJECT_TYPE_INFORMATION_CLASS,
                     type_info_buf.as_mut_ptr().cast(),
-                    type_info_buf.len() as u32,
+                    type_info_bytes,
                     &mut ret_len,
                 )
             };

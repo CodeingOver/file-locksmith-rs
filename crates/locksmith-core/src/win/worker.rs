@@ -12,14 +12,17 @@ use super::ntdll::{
 };
 use std::cell::UnsafeCell;
 use std::ffi::c_void;
+use std::os::windows::io::AsRawHandle;
 use std::ptr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, AtomicPtr, Ordering};
+use std::thread::JoinHandle;
 use std::time::Duration;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_NAME_NORMALIZED, FILE_TYPE_DISK, GetFileType, GetFinalPathNameByHandleW, VOLUME_NAME_NT,
 };
+use windows_sys::Win32::System::IO::CancelSynchronousIo;
 use windows_sys::Win32::System::Threading::{
     CreateEventW, INFINITE, SetEvent, WaitForSingleObject,
 };
@@ -30,11 +33,13 @@ const STATE_DONE: i32 = 2;
 const STATE_ABANDONED: i32 = 3;
 
 const QUERY_BUFFER_BYTES: usize = 64 * 1024;
+const CANCEL_GRACE_MS: u32 = 15;
+const MAX_ABANDONED_WORKERS: usize = 16;
 
 pub enum QueryOutcome {
     /// Query completed normally; `Some(kernel_path)` if it was a named disk file/dir, `None` otherwise.
     Resolved(Option<String>),
-    /// Query exceeded the timeout and the worker thread was abandoned safely.
+    /// Query exceeded the timeout and was cancelled or abandoned safely.
     Stalled,
 }
 
@@ -56,6 +61,8 @@ pub struct FileNameQueryWorker {
     nt_query_object: NtQueryObjectFn,
     timeout_ms: u32,
     block: Option<Arc<NameQueryBlock>>,
+    thread_handle: Option<JoinHandle<()>>,
+    abandoned_workers: usize,
 }
 
 impl FileNameQueryWorker {
@@ -65,12 +72,18 @@ impl FileNameQueryWorker {
             nt_query_object,
             timeout_ms,
             block: None,
+            thread_handle: None,
+            abandoned_workers: 0,
         }
     }
 
     fn ensure_worker(&mut self) -> Option<Arc<NameQueryBlock>> {
         if let Some(existing) = &self.block {
             return Some(Arc::clone(existing));
+        }
+
+        if self.abandoned_workers >= MAX_ABANDONED_WORKERS {
+            return None;
         }
 
         let req_raw = unsafe { CreateEventW(ptr::null(), 0, 0, ptr::null()) };
@@ -92,20 +105,24 @@ impl FileNameQueryWorker {
         });
 
         let thread_block = Arc::clone(&block);
-        let spawn_res = std::thread::Builder::new()
+        let Ok(join_handle) = std::thread::Builder::new()
             .name("locksmith-name-query".into())
-            .spawn(move || worker_loop(thread_block));
-
-        if spawn_res.is_err() {
+            .spawn(move || worker_loop(thread_block))
+        else {
             return None;
-        }
+        };
 
         self.block = Some(Arc::clone(&block));
+        self.thread_handle = Some(join_handle);
         Some(block)
     }
 
     /// Takes ownership of `file_handle` and queries its NT kernel name with stall protection.
     pub fn query(&mut self, file_handle: OwnedHandle) -> QueryOutcome {
+        if self.block.is_none() && self.abandoned_workers >= MAX_ABANDONED_WORKERS {
+            return QueryOutcome::Stalled;
+        }
+
         let Some(block) = self.ensure_worker() else {
             return QueryOutcome::Resolved(None);
         };
@@ -126,7 +143,28 @@ impl FileNameQueryWorker {
             return QueryOutcome::Resolved(name);
         }
 
-        // Timed out: attempt to atomically abandon this worker and transfer handle ownership.
+        // Timed out: first try CancelSynchronousIo so blocked pipe/device queries unwind cleanly
+        // without leaking the worker thread.
+        if let Some(join_handle) = &self.thread_handle {
+            let raw_thread = join_handle.as_raw_handle() as HANDLE;
+            unsafe {
+                CancelSynchronousIo(raw_thread);
+            }
+            let cancel_wait =
+                unsafe { WaitForSingleObject(block.done_event.raw(), CANCEL_GRACE_MS) };
+            if cancel_wait == WAIT_OBJECT_0 {
+                let name = unsafe { (*block.result.get()).take() };
+                unsafe {
+                    CloseHandle(raw_handle);
+                }
+                return match name {
+                    Some(resolved) => QueryOutcome::Resolved(Some(resolved)),
+                    None => QueryOutcome::Stalled,
+                };
+            }
+        }
+
+        // Still stalled: atomically abandon this worker and transfer handle ownership.
         match block.state.compare_exchange(
             STATE_BUSY,
             STATE_ABANDONED,
@@ -136,6 +174,8 @@ impl FileNameQueryWorker {
             Ok(_) => {
                 // Worker now owns `raw_handle` and will close it & exit if it ever unblocks.
                 self.block = None;
+                self.thread_handle = None;
+                self.abandoned_workers += 1;
                 QueryOutcome::Stalled
             }
             Err(_) => {
@@ -162,12 +202,15 @@ impl Drop for FileNameQueryWorker {
                 SetEvent(block.request_event.raw());
             }
         }
+        if let Some(handle) = self.thread_handle.take() {
+            let _ = handle.join();
+        }
     }
 }
 
 fn worker_loop(block: Arc<NameQueryBlock>) {
     let mut wide_buf = vec![0u16; 1024];
-    let mut nt_buf = vec![0u8; QUERY_BUFFER_BYTES];
+    let mut nt_buf = vec![0u64; QUERY_BUFFER_BYTES / std::mem::size_of::<u64>()];
 
     loop {
         let wait_res = unsafe { WaitForSingleObject(block.request_event.raw(), INFINITE) };
@@ -215,7 +258,7 @@ unsafe fn query_disk_handle_name(
     nt_query_object: NtQueryObjectFn,
     handle: HANDLE,
     wide_buf: &mut Vec<u16>,
-    nt_buf: &mut [u8],
+    nt_buf: &mut [u64],
 ) -> Option<String> {
     let file_type = unsafe { GetFileType(handle) };
     if file_type != FILE_TYPE_DISK {
@@ -244,13 +287,14 @@ unsafe fn query_disk_handle_name(
     }
 
     // Fallback to NtQueryObject(ObjectNameInformation) if GetFinalPathNameByHandleW fails.
+    let byte_len = std::mem::size_of_val(nt_buf) as u32;
     let mut return_length: u32 = 0;
     let status = unsafe {
         nt_query_object(
             handle,
             OBJECT_NAME_INFORMATION_CLASS,
             nt_buf.as_mut_ptr().cast(),
-            nt_buf.len() as u32,
+            byte_len,
             &mut return_length,
         )
     };

@@ -3,8 +3,7 @@
 
 use super::ntdll::{OwnedHandle, last_os_error_message, to_wide_null};
 use crate::{IpcServerGuard, IpcStartup, LocksmithError, Result};
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
+use std::os::windows::io::AsRawHandle;
 use std::path::PathBuf;
 use std::ptr;
 use std::sync::Arc;
@@ -12,19 +11,25 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread::JoinHandle;
 use windows_sys::Win32::Foundation::{
-    ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GENERIC_WRITE, GetLastError, WAIT_ABANDONED,
+    ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GENERIC_WRITE, GetLastError, HANDLE, WAIT_ABANDONED,
     WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FlushFileBuffers, OPEN_EXISTING, PIPE_ACCESS_INBOUND, ReadFile, WriteFile,
 };
+use windows_sys::Win32::System::IO::CancelSynchronousIo;
 use windows_sys::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE,
-    PIPE_UNLIMITED_INSTANCES, PIPE_WAIT, WaitNamedPipeW,
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
+    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+    WaitNamedPipeW,
 };
-use windows_sys::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
+use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+use windows_sys::Win32::System::Threading::{
+    CreateMutexW, GetCurrentProcessId, ReleaseMutex, WaitForSingleObject,
+};
 
 const PIPE_BUFFER_SIZE: u32 = 64 * 1024;
+const MAX_IPC_PAYLOAD_BYTES: usize = 1024 * 1024;
 
 pub struct IpcServerInner {
     pipe_name: String,
@@ -35,7 +40,16 @@ pub struct IpcServerInner {
 impl Drop for IpcServerInner {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
-        // Wake blocking `ConnectNamedPipe` by opening and immediately closing a client connection.
+
+        // Cancel any blocking ConnectNamedPipe / ReadFile call on the listener thread first
+        // so exit cannot hang even if a misbehaving client keeps a pipe open.
+        if let Some(h) = &self.handle {
+            unsafe {
+                CancelSynchronousIo(h.as_raw_handle() as HANDLE);
+            }
+        }
+
+        // Also send a wake-up connection in case the listener is transitioning into ConnectNamedPipe.
         let wide = to_wide_null(&self.pipe_name);
         let raw = unsafe {
             CreateFileW(
@@ -49,8 +63,19 @@ impl Drop for IpcServerInner {
             )
         };
         let _wake = OwnedHandle::from_raw(raw);
+
         if let Some(h) = self.handle.take() {
-            let _ = h.join();
+            // Bounded wait (up to 300ms) so shutdown is always crisp.
+            for _ in 0..15 {
+                if h.is_finished() {
+                    let _ = h.join();
+                    return;
+                }
+                unsafe {
+                    CancelSynchronousIo(h.as_raw_handle() as HANDLE);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
         }
     }
 }
@@ -65,11 +90,28 @@ impl Drop for MutexLockGuard {
     }
 }
 
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
 fn default_pipe_id() -> String {
-    let user = std::env::var("USERNAME").unwrap_or_else(|_| "user".into());
-    let mut hasher = DefaultHasher::new();
-    user.to_ascii_lowercase().hash(&mut hasher);
-    format!("FileLocksmithRs_{:016x}", hasher.finish())
+    let user = std::env::var("USERNAME")
+        .unwrap_or_else(|_| "user".into())
+        .to_ascii_lowercase();
+    let mut session_id: u32 = 0;
+    unsafe {
+        let _ = ProcessIdToSessionId(GetCurrentProcessId(), &mut session_id);
+    }
+    let key = format!("{session_id}:{user}");
+    format!(
+        "FileLocksmithRs_s{session_id}_{:016x}",
+        fnv1a_64(key.as_bytes())
+    )
 }
 
 pub fn init_single_instance_ipc(
@@ -136,7 +178,7 @@ fn create_pipe_instance(pipe_name: &str) -> Result<OwnedHandle> {
         CreateNamedPipeW(
             wide.as_ptr(),
             PIPE_ACCESS_INBOUND,
-            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
             PIPE_UNLIMITED_INSTANCES,
             PIPE_BUFFER_SIZE,
             PIPE_BUFFER_SIZE,
@@ -173,12 +215,13 @@ fn try_send_to_existing_pipe(pipe_name: &str, paths: &[PathBuf]) -> bool {
                 .collect::<Vec<_>>()
                 .join("\n");
             let bytes = payload.as_bytes();
+            let to_write = &bytes[..bytes.len().min(MAX_IPC_PAYLOAD_BYTES)];
             let mut written = 0u32;
             unsafe {
                 let _ = WriteFile(
                     handle.raw(),
-                    bytes.as_ptr(),
-                    bytes.len() as u32,
+                    to_write.as_ptr(),
+                    to_write.len() as u32,
                     &mut written,
                     ptr::null_mut(),
                 );
@@ -229,6 +272,9 @@ fn server_loop(
             let mut data = Vec::new();
             let mut chunk = [0u8; 4096];
             loop {
+                if data.len() >= MAX_IPC_PAYLOAD_BYTES {
+                    break;
+                }
                 let mut read = 0u32;
                 let res = unsafe {
                     ReadFile(
@@ -242,7 +288,9 @@ fn server_loop(
                 if res == 0 || read == 0 {
                     break;
                 }
-                data.extend_from_slice(&chunk[..read as usize]);
+                let remaining = MAX_IPC_PAYLOAD_BYTES - data.len();
+                let take = (read as usize).min(remaining);
+                data.extend_from_slice(&chunk[..take]);
             }
 
             let text = String::from_utf8_lossy(&data);

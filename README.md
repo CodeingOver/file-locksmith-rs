@@ -41,6 +41,31 @@ Công cụ tìm và giải phóng tệp tin hoặc thư mục đang bị khóa t
    .\locksmith.exe uninstall --restart-explorer
    ```
 
+## Cập nhật nhanh (1 lệnh)
+
+Mỗi bản dựng đậu trên nhánh `main` được tự động xuất bản lên **GitHub Releases (`latest`)** kèm `SHA256SUMS.txt`. Để cập nhật nhanh trong thư mục cài đặt:
+
+```powershell
+.\update.ps1
+```
+
+- Tự tải bản mới nhất, đối chiếu mã băm **SHA-256**, tự đổi tên các tệp đang bị giữ khóa sang `.old` rồi thay thế an toàn mà không cần nhúng mã tải mạng vào `.exe`.
+- Thêm `-RestartExplorer` nếu muốn tự động khởi động lại Explorer ngay sau khi cập nhật.
+
+## Ký số cố định bằng chứng chỉ cá nhân (Tùy chọn)
+
+Mặc định CI tạo chứng chỉ tự ký tạm để ký `FileLocksmithContextMenu.msix`. Nếu muốn CI tự động ký cố định **toàn bộ 4 tệp** (`file-locksmith.exe`, `locksmith.exe`, `locksmith_shell_ext.dll`, `FileLocksmithContextMenu.msix`) bằng cùng một chứng chỉ (hộp thoại UAC trên máy bạn chuyển sang màu xanh `Verified publisher` sau 1 lần tin cậy `.cer`):
+
+1. Tạo chứng chỉ tự ký 1 lần trên máy Windows (PowerShell) và xuất Base64:
+   ```powershell
+   $pwd = "MatKhauManhCuaBan"
+   $cert = New-SelfSignedCertificate -Type Custom -Subject "CN=CodeingOver" -KeyUsage DigitalSignature -CertStoreLocation "Cert:\CurrentUser\My" -TextExtension @("2.5.29.37={text}1.3.6.1.5.5.7.3.3","2.5.29.19={text}") -NotAfter (Get-Date).AddYears(10)
+   Export-PfxCertificate -Cert $cert -FilePath .\sign.pfx -Password (ConvertTo-SecureString $pwd -AsPlainText -Force) | Out-Null
+   Export-Certificate -Cert $cert -FilePath .\FileLocksmithContextMenu.cer | Out-Null
+   [Convert]::ToBase64String([IO.File]::ReadAllBytes(".\sign.pfx")) | Set-Clipboard
+   ```
+2. Nạp 2 GitHub Actions Secrets vào kho mã nguồn (`SIGN_PFX_BASE64` = nội dung trong clipboard, `SIGN_PFX_PASSWORD` = `$pwd`), xóa `.\sign.pfx` trên máy và import `FileLocksmithContextMenu.cer` 1 lần vào `LocalMachine\Root` + `LocalMachine\TrustedPeople`.
+
 ## Hướng dẫn sử dụng CLI (`locksmith.exe`)
 
 ```powershell
@@ -50,7 +75,7 @@ locksmith check "C:\DuAn\data.db" "C:\DuAn\thu_muc_thu_nghiem"
 # Xuất kết quả dạng JSON để tích hợp script
 locksmith check "C:\DuAn\data.db" --json
 
-# Kết thúc các tiến trình đang giữ khóa (có xác nhận, tự bảo vệ tiến trình hệ thống)
+# Kết thúc các tiến trình đang giữ khóa (có xác nhận, tự bảo vệ tiến trình hệ thống & chống PID reuse)
 locksmith kill "C:\DuAn\thu_muc_thu_nghiem"
 
 # Bỏ qua hỏi xác nhận và tự động khởi động lại Explorer nếu explorer.exe giữ khóa
@@ -59,7 +84,7 @@ locksmith kill "C:\DuAn\thu_muc_thu_nghiem" --yes --restart-explorer
 # Khởi động lại Windows Explorer thủ công
 locksmith restart-explorer
 
-# Kiểm tra trạng thái quyền Quản trị, Developer Mode và trạng thái menu Win11/Classic
+# Kiểm tra quyền Quản trị, Developer Mode, trạng thái menu Win11/Classic và toàn vẹn tệp cài đặt
 locksmith status
 ```
 

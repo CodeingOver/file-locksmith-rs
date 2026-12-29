@@ -11,7 +11,7 @@ pub fn scan_paths(_paths: &[PathBuf], _options: &ScanOptions) -> Result<ScanRepo
     Err(LocksmithError::UnsupportedPlatform)
 }
 
-pub fn terminate_process(_pid: u32) -> Result<()> {
+pub fn terminate_process_checked(_pid: u32, _expected_creation_time: Option<u64>) -> Result<()> {
     Err(LocksmithError::UnsupportedPlatform)
 }
 

@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   linux-check:
@@ -62,6 +62,9 @@ jobs:
 
       - name: Pack signed Sparse MSIX, verify DLL exports & smoke-test Appx install
         shell: pwsh
+        env:
+          SIGN_PFX_BASE64: ${{ secrets.SIGN_PFX_BASE64 }}
+          SIGN_PFX_PASSWORD: ${{ secrets.SIGN_PFX_PASSWORD }}
         run: |
           $ErrorActionPreference = 'Stop'
 
@@ -91,6 +94,7 @@ jobs:
           Copy-Item "target\release\locksmith_shell_ext.dll" "$staging\"
           Copy-Item "win11\AppxManifest.xml" "$staging\"
           Copy-Item "win11\Assets\*" "$staging\Assets\"
+          Copy-Item "scripts\update.ps1" "$staging\"
           Copy-Item "README.md" "$staging\"
           Copy-Item "LICENSE" "$staging\"
 
@@ -101,24 +105,56 @@ jobs:
           & $makeappx pack /o /h SHA256 /d $msixSrc /p $msixPath /nv
           if ($LASTEXITCODE -ne 0) { throw "makeappx pack failed with exit code $LASTEXITCODE" }
 
-          # Create self-signed Code Signing cert (CN=CodeingOver), sign MSIX, export public .cer only
-          $cert = New-SelfSignedCertificate `
-            -Type Custom `
-            -Subject "CN=CodeingOver" `
-            -KeyUsage DigitalSignature `
-            -FriendlyName "File Locksmith (Rust) Context Menu Signing" `
-            -CertStoreLocation "Cert:\CurrentUser\My" `
-            -TextExtension @("2.5.29.37={text}1.3.6.1.5.5.7.3.3", "2.5.29.19={text}") `
-            -NotAfter (Get-Date).AddYears(10)
-
           $cerPath = Join-Path $staging "FileLocksmithContextMenu.cer"
-          Export-Certificate -Cert $cert -FilePath $cerPath | Out-Null
+          $tempPfx = Join-Path $env:TEMP ("locksmith-sign-" + [Guid]::NewGuid().ToString("N") + ".pfx")
+          $importedThumbprint = $null
 
-          & $signtool sign /fd SHA256 /sha1 $cert.Thumbprint $msixPath
-          if ($LASTEXITCODE -ne 0) { throw "signtool sign failed with exit code $LASTEXITCODE" }
+          function Invoke-SignFile {
+            param([string]$TargetPath, [string]$Thumbprint, [bool]$UseTimestamp)
+            if ($UseTimestamp) {
+              & $signtool sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /sha1 $Thumbprint $TargetPath
+              if ($LASTEXITCODE -eq 0) { return }
+              Write-Warning "Timestamp server failed for $TargetPath; retrying without timestamp..."
+            }
+            & $signtool sign /fd SHA256 /sha1 $Thumbprint $TargetPath
+            if ($LASTEXITCODE -ne 0) { throw "signtool sign failed for $TargetPath with exit code $LASTEXITCODE" }
+          }
 
-          # Remove private key immediately so only the public .cer is shipped
-          Remove-Item "Cert:\CurrentUser\My\$($cert.Thumbprint)" -Force
+          try {
+            if ($env:SIGN_PFX_BASE64 -and $env:SIGN_PFX_PASSWORD) {
+              Write-Host "Signing all release binaries + MSIX using persistent certificate from GitHub Secrets"
+              [IO.File]::WriteAllBytes($tempPfx, [Convert]::FromBase64String($env:SIGN_PFX_BASE64.Trim()))
+              $secPwd = ConvertTo-SecureString -String $env:SIGN_PFX_PASSWORD -AsPlainText -Force
+              $cert = Import-PfxCertificate -FilePath $tempPfx -CertStoreLocation "Cert:\CurrentUser\My" -Password $secPwd
+              $importedThumbprint = $cert.Thumbprint
+              Export-Certificate -Cert $cert -FilePath $cerPath | Out-Null
+
+              foreach ($bin in @(
+                (Join-Path $staging "file-locksmith.exe"),
+                (Join-Path $staging "locksmith.exe"),
+                (Join-Path $staging "locksmith_shell_ext.dll"),
+                $msixPath
+              )) {
+                Invoke-SignFile -TargetPath $bin -Thumbprint $cert.Thumbprint -UseTimestamp $true
+              }
+            } else {
+              Write-Host "SIGN_PFX_BASE64 not configured; signing Sparse MSIX with ephemeral self-signed cert (CN=CodeingOver)"
+              $cert = New-SelfSignedCertificate `
+                -Type Custom `
+                -Subject "CN=CodeingOver" `
+                -KeyUsage DigitalSignature `
+                -FriendlyName "File Locksmith (Rust) Context Menu Signing" `
+                -CertStoreLocation "Cert:\CurrentUser\My" `
+                -TextExtension @("2.5.29.37={text}1.3.6.1.5.5.7.3.3", "2.5.29.19={text}") `
+                -NotAfter (Get-Date).AddYears(10)
+              $importedThumbprint = $cert.Thumbprint
+              Export-Certificate -Cert $cert -FilePath $cerPath | Out-Null
+              Invoke-SignFile -TargetPath $msixPath -Thumbprint $cert.Thumbprint -UseTimestamp $false
+            }
+          } finally {
+            if (Test-Path $tempPfx) { Remove-Item $tempPfx -Force -ErrorAction SilentlyContinue }
+            if ($importedThumbprint) { Remove-Item "Cert:\CurrentUser\My\$importedThumbprint" -Force -ErrorAction SilentlyContinue }
+          }
 
           # Verify COM DLL exports DllGetClassObject and DllCanUnloadNow at runtime
           Add-Type -TypeDefinition @"
@@ -145,7 +181,7 @@ jobs:
           Write-Host "Verified COM exports in locksmith_shell_ext.dll: DllGetClassObject & DllCanUnloadNow OK"
 
           # End-to-end smoke test: register signed Sparse MSIX via locksmith.exe install --mode win11,
-          # verify Appx package & status detection, then cleanly uninstall.
+          # verify Appx package, install file health, & status detection, then cleanly uninstall.
           & (Join-Path $staging "locksmith.exe") install --mode win11
           if ($LASTEXITCODE -ne 0) { throw "locksmith.exe install --mode win11 failed" }
 
@@ -156,6 +192,9 @@ jobs:
           $statusJson = & (Join-Path $staging "locksmith.exe") status --json | ConvertFrom-Json
           if (-not $statusJson.win11_context_menu_installed) {
             throw "Expected win11_context_menu_installed == true in locksmith status"
+          }
+          if (-not $statusJson.install_files_ok) {
+            throw "Expected install_files_ok == true in locksmith status, missing: $($statusJson.missing_files -join ', ')"
           }
 
           & (Join-Path $staging "locksmith.exe") uninstall
@@ -174,9 +213,9 @@ jobs:
           "$hash  file-locksmith-rs-windows-x64.zip" | Out-File -Encoding ascii "dist\SHA256SUMS.txt"
 
           Get-Item `
-            "target\release\file-locksmith.exe", `
-            "target\release\locksmith.exe", `
-            "target\release\locksmith_shell_ext.dll", `
+            "$staging\file-locksmith.exe", `
+            "$staging\locksmith.exe", `
+            "$staging\locksmith_shell_ext.dll", `
             $msixPath, `
             $zipPath | Select-Object Name, Length
 
@@ -191,8 +230,10 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     needs: [linux-check, windows-build-and-test]
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     steps:
       - name: Download packaged binaries
@@ -201,13 +242,43 @@ jobs:
           name: file-locksmith-rs-windows-x64
           path: dist
 
-      - name: Create GitHub Release
+      - name: Publish versioned or rolling latest GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" \
-            dist/file-locksmith-rs-windows-x64.zip \
-            dist/SHA256SUMS.txt \
-            --repo "${GITHUB_REPOSITORY}" \
-            --title "File Locksmith ${GITHUB_REF_NAME}" \
-            --generate-notes
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            gh release create "${GITHUB_REF_NAME}" \
+              dist/file-locksmith-rs-windows-x64.zip \
+              dist/SHA256SUMS.txt \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "File Locksmith ${GITHUB_REF_NAME}" \
+              --generate-notes
+          else
+            SHORT_SHA="${GITHUB_SHA:0:7}"
+            NOTES="Bản dựng Windows x64 mới nhất tự động từ nhánh \`main\` (commit \`${SHORT_SHA}\`). Chạy \`.\update.ps1\` trong thư mục cài đặt để cập nhật nhanh kèm xác minh SHA-256."
+            if gh release view latest --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+              gh api -X PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/latest" \
+                -f sha="${GITHUB_SHA}" \
+                -F force=true >/dev/null
+              gh release upload latest \
+                dist/file-locksmith-rs-windows-x64.zip \
+                dist/SHA256SUMS.txt \
+                --repo "${GITHUB_REPOSITORY}" \
+                --clobber
+              gh release edit latest \
+                --repo "${GITHUB_REPOSITORY}" \
+                --title "File Locksmith (Latest Build - ${SHORT_SHA})" \
+                --notes "${NOTES}" \
+                --latest
+            else
+              gh release create latest \
+                dist/file-locksmith-rs-windows-x64.zip \
+                dist/SHA256SUMS.txt \
+                --repo "${GITHUB_REPOSITORY}" \
+                --target "${GITHUB_SHA}" \
+                --title "File Locksmith (Latest Build - ${SHORT_SHA})" \
+                --notes "${NOTES}" \
+                --latest
+            fi
+          fi

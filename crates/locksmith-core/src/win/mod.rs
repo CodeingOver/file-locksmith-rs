@@ -22,7 +22,7 @@ use std::time::Instant;
 pub use icon::extract_process_icon;
 pub use ipc::{IpcServerInner, init_single_instance_ipc};
 pub use process::{
-    is_elevated, open_file_location, relaunch_elevated, restart_explorer, terminate_process,
+    is_elevated, open_file_location, relaunch_elevated, restart_explorer, terminate_process_checked,
 };
 pub use registry::{install_context_menu, is_context_menu_installed, uninstall_context_menu};
 pub use theme::is_windows_dark_mode;
@@ -113,6 +113,7 @@ pub fn scan_paths(paths: &[PathBuf], options: &ScanOptions) -> Result<ScanReport
                 .or_else(|| modules::query_process_image_path(pid));
             let owner = process::pid_to_owner(pid);
             let risk = classify_process(pid, &name);
+            let creation_time = process::process_creation_time(pid);
 
             LockingProcess {
                 pid,
@@ -123,6 +124,7 @@ pub fn scan_paths(paths: &[PathBuf], options: &ScanOptions) -> Result<ScanReport
                 locked_files: lock.files.into_iter().collect(),
                 sources: lock.sources.into_iter().collect(),
                 risk,
+                creation_time,
             }
         })
         .collect();

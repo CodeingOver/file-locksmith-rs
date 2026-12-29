@@ -5,9 +5,9 @@ mod theme;
 
 use app::LocksmithApp;
 use locksmith_core::{
-    IpcStartup, init_single_instance_ipc, install_context_menu, install_win11_context_menu,
-    is_win11_context_menu_installed, is_windows_11, read_and_remove_paths_file,
-    uninstall_context_menu, uninstall_win11_context_menu,
+    IpcStartup, check_install_files, init_single_instance_ipc, install_context_menu,
+    install_win11_context_menu, is_win11_context_menu_installed, is_windows_11,
+    read_and_remove_paths_file, uninstall_context_menu, uninstall_win11_context_menu,
 };
 use std::path::PathBuf;
 
@@ -60,21 +60,32 @@ fn main() {
                 }
             };
             let dir = exe.parent().unwrap_or_else(|| std::path::Path::new("."));
-            let use_win11 = is_windows_11() && dir.join("locksmith_shell_ext.dll").exists();
+            let health = check_install_files(dir);
+            let use_win11 = is_windows_11() && health.is_win11_complete();
 
             let msg_res = if use_win11 {
                 install_win11_context_menu(dir).map(|_| {
                     let _ = uninstall_context_menu();
-                    "Installed \"Unlock with File Locksmith\" in the Windows 11 top-level context menu.\n\nIf it does not appear immediately, restart Windows Explorer (locksmith.exe restart-explorer)."
+                    "Installed \"Unlock with File Locksmith\" in the Windows 11 top-level context menu.\n\nIf it does not appear immediately, restart Windows Explorer (locksmith.exe restart-explorer).".to_string()
                 })
             } else {
+                let win11_warn = if is_windows_11() && !health.missing_win11_files.is_empty() {
+                    format!(
+                        "\n\nWarning: Installed classic menu only because Windows 11 shell files are missing:\n  {}",
+                        health.missing_win11_files.join(", ")
+                    )
+                } else {
+                    String::new()
+                };
                 install_context_menu(&exe).map(|()| {
-                    "Installed \"Unlock with File Locksmith\" in Windows Explorer context menu."
+                    format!(
+                        "Installed \"Unlock with File Locksmith\" in Windows Explorer classic context menu.{win11_warn}"
+                    )
                 })
             };
 
             match msg_res {
-                Ok(msg) => show_message_box("File Locksmith", msg, false),
+                Ok(msg) => show_message_box("File Locksmith", &msg, false),
                 Err(err) => show_message_box(
                     "File Locksmith",
                     &format!("Failed to install context menu:\n{err}"),
